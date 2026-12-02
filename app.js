@@ -412,111 +412,7 @@ async function syncStateFromCloud(silent = true, force = false) {
       json = await res.json();
     }
     if (json && json.status === 'success') {
-      // 效能優化：若背景靜默輪詢時雲端 updatedAt 毫無變更且考官授權身分未切換，直接跳過重繪以節省 CPU
-      if (silent && !force && json.updatedAt && json.updatedAt === lastCloudUpdatedAt && lastCloudSyncExaminer === isExaminerAuthenticated) {
-        updateCloudStatusUI();
-        return true;
-      }
-      if (json.updatedAt) {
-        lastCloudUpdatedAt = json.updatedAt;
-      }
-      const roleJustUpgraded = isExaminerAuthenticated && !lastCloudSyncExaminer;
-      lastCloudSyncExaminer = isExaminerAuthenticated;
-      if (json.userProfile && typeof json.userProfile === 'object') {
-        currentExaminerProfile = json.userProfile;
-      }
-
-      // 讀取試卷庫：M6 考官僅顯示自己上傳的試卷 (管理員為全部)，允許空陣列覆寫舊快取
-      const cloudLibrary = (json.isExaminer === true && Array.isArray(json.examLibrary))
-        ? json.examLibrary
-        : ((Array.isArray(json.examLibrary) && json.examLibrary.length > 0)
-          ? json.examLibrary
-          : (json.examData && Array.isArray(json.examData.examLibrary) && json.examData.examLibrary.length > 0
-            ? json.examData.examLibrary
-            : null));
-
-      // 當考官已登入後台或剛異動過試卷庫時，背景靜默輪詢 (silent=true) 不覆蓋本機試卷庫，避免新匯入或手動編輯內容被雲端舊狀態覆蓋
-      const shouldSyncExamLibrary = !silent || force || roleJustUpgraded || (!isExaminerAuthenticated && (Date.now() - lastExamLibrarySaveAt > 15000));
-      if (shouldSyncExamLibrary && cloudLibrary) {
-        examLibrary = cloudLibrary;
-        localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
-        if (!currentSelectedExamId || !examLibrary.some(e => e.id === currentSelectedExamId)) {
-          currentSelectedExamId = examLibrary[0] ? examLibrary[0].id : '';
-        }
-      }
-
-      // 當考官已登入後台或剛修改過試卷設定時，背景輪詢 (silent=true) 不覆蓋本機 examData，避免手動修改的「當前試卷資訊」跳回舊範本內容
-      const shouldSyncExamData = !silent || force || roleJustUpgraded || (!isExaminerAuthenticated && (Date.now() - lastExamDataSaveAt > 15000));
-      if (shouldSyncExamData && json.examData && Array.isArray(json.examData.questions)) {
-        const localAnswerMap = {};
-        if (json.isExaminer !== true) {
-          if (examData && Array.isArray(examData.questions)) {
-            examData.questions.forEach(q => {
-              if (q && q.id && q.answer !== undefined) localAnswerMap[q.id] = q.answer;
-            });
-          }
-          const matchedLibExam = Array.isArray(examLibrary)
-            ? examLibrary.find(e => e && e.id === (json.examData.id || 'exam_default'))
-            : null;
-          if (matchedLibExam && Array.isArray(matchedLibExam.questions)) {
-            matchedLibExam.questions.forEach(q => {
-              if (q && q.id && q.answer !== undefined && localAnswerMap[q.id] === undefined) {
-                localAnswerMap[q.id] = q.answer;
-              }
-            });
-          }
-        }
-
-        const mergedQuestions = json.examData.questions.map(q => {
-          if (q && q.answer === undefined && localAnswerMap[q.id] !== undefined) {
-            return Object.assign({}, q, { answer: localAnswerMap[q.id] });
-          }
-          return q;
-        });
-
-        examData = {
-          id: json.examData.id || 'exam_default',
-          title: json.examData.title ?? '',
-          durationMinutes: json.examData.durationMinutes === '' ? '' : (Number(json.examData.durationMinutes) || 60),
-          examDate: normalizeDateForInput(json.examData.examDate ?? ''),
-          isExamOpen: Boolean(json.examData.isExamOpen),
-          openedAt: json.examData.openedAt ? Number(json.examData.openedAt) : (json.examData.isExamOpen ? (examData.openedAt || Date.now()) : null),
-          ownerId: json.examData.ownerId || '',
-          ownerName: json.examData.ownerName || '',
-          startedByUserId: json.examData.startedByUserId || '',
-          startedByName: json.examData.startedByName || '',
-          activeExamToken: json.isExaminer === true
-            ? (json.examData.activeExamToken || null)
-            : (json.examData.activeExamToken || examData.activeExamToken || null),
-          questions: mergedQuestions
-        };
-        // 若為考官授權同步，或題目含有完整答案，才寫入本機儲存，避免考生模式無答案資料覆蓋單機版題庫
-        if (json.isExaminer !== false || mergedQuestions.every(q => q && q.answer !== undefined)) {
-          localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
-        }
-      }
-      if (json.isExaminer !== false && Array.isArray(json.submissions)) {
-        submissions = json.submissions;
-        localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
-      }
-      if (json.isExaminer !== false && Array.isArray(json.historySessions)) {
-        historySessions = json.historySessions;
-        localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
-      }
-
-      if (!activeSession.isActive) {
-        renderStudentLoginMeta();
-      }
-      if (isExaminerAuthenticated) {
-        refreshExaminerAllViews();
-      }
-      updateCloudStatusUI();
-
-      if (!silent) {
-        const statusStr = examData.isExamOpen ? '開放中' : '已關閉';
-        showToast(`✅ 雲端同步成功！試卷狀態：【${statusStr}】，共 ${examData.questions.length} 題，已交卷 ${submissions.length} 人。`);
-      }
-      return true;
+      return applyCloudStatePayload(json, silent, force, false);
     }
   } catch (err) {
     console.warn('Cloud sync error:', err);
@@ -525,6 +421,118 @@ async function syncStateFromCloud(silent = true, force = false) {
     }
   }
   return false;
+}
+
+function applyCloudStatePayload(json, silent = true, force = false, skipRender = false) {
+  if (!json || json.status !== 'success') return false;
+
+  // 效能優化：若背景靜默輪詢時雲端 updatedAt 毫無變更且考官授權身分未切換，直接跳過重繪以節省 CPU
+  if (silent && !force && json.updatedAt && json.updatedAt === lastCloudUpdatedAt && lastCloudSyncExaminer === isExaminerAuthenticated) {
+    updateCloudStatusUI();
+    return true;
+  }
+  if (json.updatedAt) {
+    lastCloudUpdatedAt = json.updatedAt;
+  }
+  const roleJustUpgraded = isExaminerAuthenticated && !lastCloudSyncExaminer;
+  lastCloudSyncExaminer = isExaminerAuthenticated;
+  if (json.userProfile && typeof json.userProfile === 'object') {
+    currentExaminerProfile = json.userProfile;
+  }
+
+  // 讀取試卷庫：M6 考官僅顯示自己上傳的試卷 (管理員為全部)，允許空陣列覆寫舊快取
+  const cloudLibrary = (json.isExaminer === true && Array.isArray(json.examLibrary))
+    ? json.examLibrary
+    : ((Array.isArray(json.examLibrary) && json.examLibrary.length > 0)
+      ? json.examLibrary
+      : (json.examData && Array.isArray(json.examData.examLibrary) && json.examData.examLibrary.length > 0
+        ? json.examData.examLibrary
+        : null));
+
+  // 當考官已登入後台或剛異動過試卷庫時，背景靜默輪詢 (silent=true) 不覆蓋本機試卷庫，避免新匯入或手動編輯內容被雲端舊狀態覆蓋
+  const shouldSyncExamLibrary = !silent || force || roleJustUpgraded || (!isExaminerAuthenticated && (Date.now() - lastExamLibrarySaveAt > 15000));
+  if (shouldSyncExamLibrary && cloudLibrary) {
+    examLibrary = cloudLibrary;
+    localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
+    if (!currentSelectedExamId || !examLibrary.some(e => e.id === currentSelectedExamId)) {
+      currentSelectedExamId = examLibrary[0] ? examLibrary[0].id : '';
+    }
+  }
+
+  // 當考官已登入後台或剛修改過試卷設定時，背景輪詢 (silent=true) 不覆蓋本機 examData，避免手動修改的「當前試卷資訊」跳回舊範本內容
+  const shouldSyncExamData = !silent || force || roleJustUpgraded || (!isExaminerAuthenticated && (Date.now() - lastExamDataSaveAt > 15000));
+  if (shouldSyncExamData && json.examData && Array.isArray(json.examData.questions)) {
+    const localAnswerMap = {};
+    if (json.isExaminer !== true) {
+      if (examData && Array.isArray(examData.questions)) {
+        examData.questions.forEach(q => {
+          if (q && q.id && q.answer !== undefined) localAnswerMap[q.id] = q.answer;
+        });
+      }
+      const matchedLibExam = Array.isArray(examLibrary)
+        ? examLibrary.find(e => e && e.id === (json.examData.id || 'exam_default'))
+        : null;
+      if (matchedLibExam && Array.isArray(matchedLibExam.questions)) {
+        matchedLibExam.questions.forEach(q => {
+          if (q && q.id && q.answer !== undefined && localAnswerMap[q.id] === undefined) {
+            localAnswerMap[q.id] = q.answer;
+          }
+        });
+      }
+    }
+
+    const mergedQuestions = json.examData.questions.map(q => {
+      if (q && q.answer === undefined && localAnswerMap[q.id] !== undefined) {
+        return Object.assign({}, q, { answer: localAnswerMap[q.id] });
+      }
+      return q;
+    });
+
+    examData = {
+      id: json.examData.id || 'exam_default',
+      title: json.examData.title ?? '',
+      durationMinutes: json.examData.durationMinutes === '' ? '' : (Number(json.examData.durationMinutes) || 60),
+      examDate: normalizeDateForInput(json.examData.examDate ?? ''),
+      isExamOpen: Boolean(json.examData.isExamOpen),
+      openedAt: json.examData.openedAt ? Number(json.examData.openedAt) : (json.examData.isExamOpen ? (examData.openedAt || Date.now()) : null),
+      ownerId: json.examData.ownerId || '',
+      ownerName: json.examData.ownerName || '',
+      startedByUserId: json.examData.startedByUserId || '',
+      startedByName: json.examData.startedByName || '',
+      activeExamToken: json.isExaminer === true
+        ? (json.examData.activeExamToken || null)
+        : (json.examData.activeExamToken || examData.activeExamToken || null),
+      questions: mergedQuestions
+    };
+    // 若為考官授權同步，或題目含有完整答案，才寫入本機儲存，避免考生模式無答案資料覆蓋單機版題庫
+    if (json.isExaminer !== false || mergedQuestions.every(q => q && q.answer !== undefined)) {
+      localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+    }
+  }
+  if (json.isExaminer !== false && Array.isArray(json.submissions)) {
+    submissions = json.submissions;
+    localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+  }
+  if (json.isExaminer !== false && Array.isArray(json.historySessions)) {
+    historySessions = json.historySessions;
+    localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
+  }
+
+  if (!skipRender) {
+    if (!activeSession.isActive) {
+      renderStudentLoginMeta();
+    }
+    if (isExaminerAuthenticated) {
+      refreshExaminerAllViews();
+    }
+    updateCloudStatusUI();
+  }
+
+  if (!silent) {
+    const statusStr = examData.isExamOpen ? '開放中' : '已關閉';
+    showToast(`✅ 雲端同步成功！試卷狀態：【${statusStr}】，共 ${examData.questions.length} 題，已交卷 ${submissions.length} 人。`);
+  }
+  return true;
 }
 
 async function postToCloud(payload, maxRetries = 2) {
@@ -2736,6 +2744,7 @@ async function handlePinLogin(event) {
   isPinLoggingIn = true;
   let isPinValid = false;
   let issuedSessionToken = '';
+  let loginInitialState = null;
   errBox.classList.add('hidden');
   if (loadingBar) loadingBar.classList.remove('hidden');
   if (pinBtn) pinBtn.disabled = true;
@@ -2762,6 +2771,9 @@ async function handlePinLogin(event) {
         isPinValid = true;
         issuedSessionToken = verifyRes.sessionToken || '';
         currentExaminerProfile = verifyRes.userProfile || null;
+        loginInitialState = (verifyRes.initialState && verifyRes.initialState.status === 'success')
+          ? verifyRes.initialState
+          : null;
         localStorage.removeItem(STORAGE_KEYS.EXAMINER_PIN_HASH);
       } else if (verifyRes && (verifyRes.status === 'turnstile_failed' || verifyRes.status === 'pending_review')) {
         isPinValid = false;
@@ -2791,7 +2803,11 @@ async function handlePinLogin(event) {
       lastExaminerActivityTime = Date.now();
       lastExaminerActivityRecordAt = Date.now();
       errBox.classList.add('hidden');
-      if (gasUrl) {
+      if (loginInitialState) {
+        // 效能優化：直接使用 verifyExaminer 一併回傳的初始狀態，省去第二次 getExamState 網路往返
+        applyCloudStatePayload(loginInitialState, true, true, true);
+      } else if (gasUrl) {
+        // 向下相容舊版 GAS 部署：若後端尚未回傳 initialState，才補發 getExamState
         await syncStateFromCloud(true, true);
       }
       showExaminerDashboard();
@@ -3528,8 +3544,8 @@ function renderExaminerSettingsTab() {
 function showExaminerDashboard() {
   document.getElementById('examinerPinView').classList.add('hidden');
   document.getElementById('examinerDashboardView').classList.remove('hidden');
-  renderExaminerSettingsTab();
-  refreshExaminerAllViews(true);
+  // 效能優化：登入後僅立即渲染預設活動分頁（題庫與試卷管理）與頁籤計數徽章，其餘分頁於切換時再延遲渲染
+  refreshExaminerAllViews(false);
 }
 
 function switchExaminerTab(tabId) {
