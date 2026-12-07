@@ -1589,7 +1589,7 @@ async function handleStartExam(event) {
     return;
   }
 
-  // 若已連線雲端，開考前先向雲端拉取最新題庫、開放狀態並驗證 Email 是否已作答
+  // 若已連線雲端，開考前先向雲端拉取最新題庫、開放狀態並驗證考生姓名與 Email 是否已作答
   const gasUrl = getActiveGasUrl();
   if (gasUrl) {
     if (startBtn) {
@@ -1597,10 +1597,10 @@ async function handleStartExam(event) {
       startBtn.textContent = '正在同步載入試卷...';
     }
     await syncStateFromCloud(true);
-    let cloudEmailDuplicate = null;
+    let cloudDuplicate = null;
     try {
       const tokenQuery = urlToken ? `&token=${encodeURIComponent(urlToken)}` : '';
-      const checkRes = await fetch(`${gasUrl}?action=checkEmail&email=${encodeURIComponent(emailInput)}${tokenQuery}&_t=${Date.now()}`);
+      const checkRes = await fetch(`${gasUrl}?action=checkEmail&email=${encodeURIComponent(emailInput)}&name=${encodeURIComponent(nameInput)}${tokenQuery}&_t=${Date.now()}`);
       const checkJson = await checkRes.json();
       if (checkJson && checkJson.status === 'token_invalid') {
         if (startBtn) {
@@ -1611,16 +1611,22 @@ async function handleStartExam(event) {
         return;
       }
       if (checkJson && checkJson.status === 'success' && checkJson.exists) {
-        cloudEmailDuplicate = checkJson;
+        cloudDuplicate = checkJson;
       }
     } catch (e) { }
     if (startBtn) {
       startBtn.disabled = false;
       startBtn.innerHTML = `進入全螢幕並開始作答 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>`;
     }
-    if (cloudEmailDuplicate) {
-      const timeNote = cloudEmailDuplicate.submittedAt ? ` (${cloudEmailDuplicate.submittedAt})` : '';
-      showLoginError(`電子郵件「${emailInput}」已於本場次${timeNote}完成交卷，同一組 Email 限作答一次！`);
+    if (cloudDuplicate) {
+      const timeNote = cloudDuplicate.submittedAt ? ` (${cloudDuplicate.submittedAt})` : '';
+      if (cloudDuplicate.duplicateBy === 'both' || (cloudDuplicate.emailExists && cloudDuplicate.nameExists)) {
+        showLoginError(`考生姓名「${nameInput}」與電子郵件「${emailInput}」已於本場次${timeNote}完成交卷，同一姓名與 Email 皆限作答一次！`);
+      } else if (cloudDuplicate.duplicateBy === 'name' || (cloudDuplicate.nameExists && !cloudDuplicate.emailExists)) {
+        showLoginError(`考生姓名「${nameInput}」已於本場次${timeNote}完成交卷，同一考生姓名限作答一次！`);
+      } else {
+        showLoginError(`電子郵件「${emailInput}」已於本場次${timeNote}完成交卷，同一組 Email 限作答一次！`);
+      }
       return;
     }
   }
@@ -1636,12 +1642,23 @@ async function handleStartExam(event) {
     return;
   }
 
-  // 檢查當前場次同一電子郵件 (Email) 是否已作答過 (不區分大小寫)
-  const duplicated = submissions.find(
-    s => s.studentEmail && String(s.studentEmail).trim().toLowerCase() === emailInput.toLowerCase()
+  // 檢查當前場次同一考生姓名或電子郵件 (Email) 是否已作答過 (不區分大小寫)
+  const emailLower = emailInput.toLowerCase();
+  const nameLower = nameInput.toLowerCase();
+  const duplicatedByEmail = submissions.find(
+    s => s.studentEmail && String(s.studentEmail).trim().toLowerCase() === emailLower
   );
-  if (duplicated) {
-    showLoginError(`電子郵件「${emailInput}」已於本場次 (${duplicated.submittedAt}) 完成交卷，同一組 Email 限作答一次！`);
+  const duplicatedByName = submissions.find(
+    s => s.studentName && String(s.studentName).trim().toLowerCase() === nameLower
+  );
+  if (duplicatedByEmail || duplicatedByName) {
+    if (duplicatedByEmail && duplicatedByName) {
+      showLoginError(`考生姓名「${nameInput}」與電子郵件「${emailInput}」已於本場次 (${duplicatedByEmail.submittedAt}) 完成交卷，同一姓名與 Email 皆限作答一次！`);
+    } else if (duplicatedByEmail) {
+      showLoginError(`電子郵件「${emailInput}」已於本場次 (${duplicatedByEmail.submittedAt}) 完成交卷，同一組 Email 限作答一次！`);
+    } else {
+      showLoginError(`考生姓名「${nameInput}」已於本場次 (${duplicatedByName.submittedAt}) 完成交卷，同一考生姓名限作答一次！`);
+    }
     return;
   }
 
@@ -4951,7 +4968,7 @@ function deleteSingleSubmission(subId, sessionId = 'CURRENT') {
       return;
     }
   }
-  if (!confirm('確定要刪除此位考生的作答紀錄嗎？（刪除後該電子郵件即可重新應試）')) return;
+  if (!confirm('確定要刪除此位考生的作答紀錄嗎？（刪除後該考生姓名與電子郵件即可重新應試）')) return;
   if (sessionId === 'CURRENT') {
     submissions = submissions.filter(s => s.id !== subId);
     saveSubmissionsToStorage(true);
