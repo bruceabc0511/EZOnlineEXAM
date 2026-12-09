@@ -1319,11 +1319,11 @@ function renderExamControlBanner() {
     banner.classList.add('is-open');
     badge.className = 'exam-status-indicator open';
     badge.textContent = '測驗中';
-    desc.textContent = `試卷【${examData.title || '未命名測驗'}】已開放作答（開考考官：${starterLabel}）！`;
+    desc.textContent = `試卷【${examData.title || '未命名測驗'}】已開放作答！ （ 開考考官： ${starterLabel} ）`;
     btnStart.classList.add('hidden');
     btnStop.classList.remove('hidden');
     btnStop.disabled = !canManageSession;
-    btnStop.textContent = canManageSession ? '結束作答' : `🔒 ${starterLabel} 測驗中 (無法結束他人測驗)`;
+    btnStop.textContent = canManageSession ? '結束作答' : `🔒 測驗中 (無法結束他人測驗)`;
     startExaminerLiveTimer();
   } else {
     banner.classList.remove('is-open');
