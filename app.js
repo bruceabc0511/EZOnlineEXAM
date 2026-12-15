@@ -95,9 +95,8 @@ let cloudPollTimer = null;
 let examinerLiveTimerInterval = null;
 let lastExamDataSaveAt = 0;
 let lastExamLibrarySaveAt = 0;
-let isGasUrlUnlockedBySecret = false;
-let gasSecretClickCount = 0;
-let gasSecretClickResetTimer = null;
+let lastRenderedShareQrUrl = '';
+let lastPendingSubmissionPayload = null;
 let editingQuestionId = null;
 let currentExamTokenStatus = 'unknown'; // 'valid' | 'expired' | 'invalid' | 'not_generated'
 let examTokenCountdownTimer = null;
@@ -270,11 +269,12 @@ function updateCloudStatusUI() {
     if (text) text.textContent = '已連線';
     const shareUrl = buildStudentShareUrl();
     if (shareInput) shareInput.value = shareUrl;
-    if (qrImg && qrHint) {
+    if (qrImg && qrHint && shareUrl !== lastRenderedShareQrUrl) {
       const qrDataUrl = generateLocalQrDataUrl(shareUrl);
       if (qrDataUrl) {
         qrImg.src = qrDataUrl;
         qrImg.classList.remove('hidden');
+        lastRenderedShareQrUrl = shareUrl;
       }
       qrHint.innerHTML = '<span style="color:var(--primary); font-weight:600; cursor:pointer;" onclick="openStandaloneQrPage()">🔍 點選 QR Code 可開啟獨立頁面單獨顯示</span>';
     }
@@ -282,37 +282,13 @@ function updateCloudStatusUI() {
     if (dot) dot.classList.add('offline');
     if (text) text.textContent = '尚未連線';
     if (shareInput) shareInput.value = window.location.origin + window.location.pathname;
+    lastRenderedShareQrUrl = '';
     if (qrImg && qrHint) {
       qrImg.classList.add('hidden');
       qrHint.textContent = '請先於上方填入 Google Apps Script 網址並儲存，即可產生跨裝置多人連線 QR Code';
     }
   }
   updateExamLinkTabUI();
-}
-
-function handleGasCloudIconClick() {
-  const gasUrl = getActiveGasUrl();
-  if (!gasUrl || isGasUrlUnlockedBySecret) return;
-
-  gasSecretClickCount += 1;
-  if (gasSecretClickResetTimer) {
-    clearTimeout(gasSecretClickResetTimer);
-  }
-  gasSecretClickResetTimer = setTimeout(() => {
-    gasSecretClickCount = 0;
-  }, 4000);
-
-  if (gasSecretClickCount >= 10) {
-    gasSecretClickCount = 0;
-    isGasUrlUnlockedBySecret = true;
-    updateCloudStatusUI();
-    const urlInput = document.getElementById('gasWebAppUrlInput');
-    if (urlInput) {
-      urlInput.focus();
-      urlInput.select();
-    }
-    showToast('🔓 已開啟 Google Apps Script 網址欄位編輯權限！');
-  }
 }
 
 function handleCloudPillClick() {
@@ -363,10 +339,12 @@ document.addEventListener('visibilitychange', () => {
       } else {
         const gasUrl = getActiveGasUrl();
         if (gasUrl) {
-          fetch(`${gasUrl}?action=checkState&_t=${Date.now()}`)
+          const urlToken = getUrlExamToken();
+          const tokenParam = urlToken ? `&token=${encodeURIComponent(urlToken)}` : '';
+          fetch(`${gasUrl}?action=checkState${tokenParam}&_t=${Date.now()}`)
             .then(res => res.json())
             .then(json => {
-              if (json && json.status === 'success' && json.isExamOpen === false) {
+              if (json && json.status === 'success' && json.updatedAt && json.isExamOpen === false) {
                 examData.isExamOpen = false;
                 if (activeSession.isActive) {
                   finalizeExamSubmission('測驗結束強制交卷');
@@ -578,8 +556,6 @@ async function saveGasUrlConfig() {
 
   if (!val) {
     localStorage.removeItem(STORAGE_KEYS.GAS_URL);
-    isGasUrlUnlockedBySecret = false;
-    gasSecretClickCount = 0;
     updateCloudStatusUI();
     showToast('⚪ 已解除綁定並切換回本機儲存模式');
     return;
@@ -591,8 +567,6 @@ async function saveGasUrlConfig() {
   }
 
   localStorage.setItem(STORAGE_KEYS.GAS_URL, val);
-  isGasUrlUnlockedBySecret = false;
-  gasSecretClickCount = 0;
   updateCloudStatusUI();
   startCloudPolling();
 
@@ -756,6 +730,7 @@ async function handleGenerateExamToken() {
   const durationMinutes = examDurationMins + 15;
   const durationMs = durationMinutes * 60 * 1000;
 
+  const prevTokenSnapshot = examData.activeExamToken ? JSON.parse(JSON.stringify(examData.activeExamToken)) : null;
   examData.activeExamToken = {
     token: token,
     createdAt: now,
@@ -765,9 +740,15 @@ async function handleGenerateExamToken() {
     createdByName: (currentExaminerProfile && currentExaminerProfile.displayName) || '考官'
   };
 
-  saveExamDataToStorage(true);
+  const ok = await saveExamDataToStorage(true);
+  if (!ok) {
+    examData.activeExamToken = prevTokenSnapshot;
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+    updateExamLinkTabUI();
+    return;
+  }
   updateExamLinkTabUI();
-  showToast(`🎲 已成功生成隨機測驗連結（有效時間 ${durationMinutes} 分鐘！`);
+  showToast(`🎲 已成功生成隨機測驗連結（有效時間 ${durationMinutes} 分鐘）！`);
 }
 
 async function handleRevokeExamToken() {
@@ -794,6 +775,7 @@ async function handleRevokeExamToken() {
   const confirmRevoke = confirm(confirmMessage);
   if (!confirmRevoke) return;
 
+  const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
   examData.activeExamToken = null;
   if (isExamRunning) {
     examData.isExamOpen = false;
@@ -801,7 +783,13 @@ async function handleRevokeExamToken() {
     stopExaminerLiveTimer();
   }
 
-  saveExamDataToStorage(true);
+  const ok = await saveExamDataToStorage(true);
+  if (!ok) {
+    examData = prevExamSnapshot;
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+    refreshExaminerAllViews();
+    return;
+  }
   if (isExamRunning) {
     refreshExaminerAllViews();
     if (activeSession && activeSession.isActive) {
@@ -860,6 +848,7 @@ function updateExamLinkTabUI() {
       btnRevokeToken.classList.add('hidden');
     }
     if (shareInput) shareInput.value = '';
+    lastRenderedShareQrUrl = '';
     if (qrImg) qrImg.classList.add('hidden');
     if (qrHint) qrHint.textContent = '請先點擊上方按鈕生成隨機測驗連結，系統將自動產生專屬作答網址與 QR Code';
     return;
@@ -915,11 +904,12 @@ function updateExamLinkTabUI() {
 
   const shareUrl = buildStudentShareUrl();
   if (shareInput) shareInput.value = shareUrl;
-  if (qrImg && qrHint) {
+  if (qrImg && qrHint && shareUrl !== lastRenderedShareQrUrl) {
     const qrDataUrl = generateLocalQrDataUrl(shareUrl);
     if (qrDataUrl) {
       qrImg.src = qrDataUrl;
       qrImg.classList.remove('hidden');
+      lastRenderedShareQrUrl = shareUrl;
     }
     qrHint.innerHTML = '<span style="color:var(--primary); font-weight:600; cursor:pointer;" onclick="openStandaloneQrPage()">🔍 點選 QR Code 可開啟獨立全螢幕頁面投放大螢幕</span>';
   }
@@ -1100,7 +1090,38 @@ function loadExamData() {
   return JSON.parse(JSON.stringify(DEFAULT_EXAM_DATA));
 }
 
-function saveExamDataToStorage(syncCloud = true) {
+function handleCloudMutationResult(res, fallbackErrMsg = '雲端同步失敗，請檢查網路連線後再試') {
+  if (res && res.status === 'unauthorized') {
+    logoutExaminer('session_expired');
+    return false;
+  }
+  if (!res || res.status !== 'success') {
+    alert((res && res.message) ? res.message : fallbackErrMsg);
+    syncStateFromCloud(true, true);
+    return false;
+  }
+  if (res.examData && typeof res.examData === 'object') {
+    examData = Object.assign({}, examData, res.examData, {
+      examDate: normalizeDateForInput(res.examData.examDate ?? '')
+    });
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+  }
+  if (Array.isArray(res.examLibrary)) {
+    examLibrary = res.examLibrary;
+    localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
+  }
+  if (Array.isArray(res.submissions)) {
+    submissions = res.submissions;
+    localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+  }
+  if (Array.isArray(res.historySessions)) {
+    historySessions = res.historySessions;
+    localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
+  }
+  return true;
+}
+
+async function saveExamDataToStorage(syncCloud = true) {
   lastExamDataSaveAt = Date.now();
   // 保持 examData 乾淨，不將試卷庫附加於當前測驗設定中
   if (examData && examData.examLibrary) {
@@ -1112,12 +1133,92 @@ function saveExamDataToStorage(syncCloud = true) {
     renderExamControlBanner();
   }
   if (syncCloud && getActiveGasUrl()) {
-    postToCloud({
+    const res = await postToCloud({
       action: 'saveExamData',
-      examData: examData,
-      examLibrary: (typeof examLibrary !== 'undefined' ? examLibrary : [])
+      examData: examData
     });
+    return handleCloudMutationResult(res, '❌ 試卷設定同步至雲端失敗，請稍後再試！');
   }
+  return true;
+}
+
+async function upsertExamToCloud(exam, opts = {}) {
+  lastExamLibrarySaveAt = Date.now();
+  localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
+  if (opts.syncActiveExam) {
+    lastExamDataSaveAt = Date.now();
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+  }
+  if (!getActiveGasUrl()) return true;
+  let res = await postToCloud({
+    action: 'upsertExam',
+    exam: exam,
+    syncActiveExam: Boolean(opts.syncActiveExam),
+    regradeActiveSubmissions: Boolean(opts.regradeActiveSubmissions)
+  });
+  if (res && res.status === 'error' && String(res.message || '').includes('未知的 POST action')) {
+    res = await postToCloud({ action: 'saveExamLibrary', examLibrary: examLibrary });
+    if (opts.syncActiveExam) {
+      await postToCloud({ action: 'saveExamData', examData: examData });
+    }
+  }
+  return handleCloudMutationResult(res, '❌ 試卷同步至雲端失敗，請檢查網路連線後再試！');
+}
+
+async function deleteExamFromCloud(examId) {
+  lastExamLibrarySaveAt = Date.now();
+  localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
+  if (!getActiveGasUrl()) return true;
+  let res = await postToCloud({
+    action: 'deleteExam',
+    examId: examId
+  });
+  if (res && res.status === 'error' && String(res.message || '').includes('未知的 POST action')) {
+    res = await postToCloud({ action: 'saveExamLibrary', examLibrary: examLibrary });
+    await postToCloud({ action: 'saveExamData', examData: examData });
+  }
+  return handleCloudMutationResult(res, '❌ 自雲端刪除試卷失敗，請稍後再試！');
+}
+
+async function deleteSubmissionFromCloud(subId, sessionId = 'CURRENT', stats = null) {
+  if (sessionId === 'CURRENT') {
+    localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+  } else {
+    localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
+  }
+  if (!getActiveGasUrl()) return true;
+  let res = await postToCloud({
+    action: 'deleteSubmission',
+    subId: subId,
+    sessionId: sessionId,
+    stats: stats
+  });
+  if (res && res.status === 'error' && String(res.message || '').includes('未知的 POST action')) {
+    res = sessionId === 'CURRENT'
+      ? await postToCloud({ action: 'syncSubmissions', examData: examData, submissions: submissions })
+      : await postToCloud({ action: 'syncHistory', historySessions: historySessions });
+  }
+  return handleCloudMutationResult(res, '❌ 刪除雲端成績紀錄失敗，請稍後再試！');
+}
+
+async function clearSubmissionsFromCloud() {
+  localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+  if (!getActiveGasUrl()) return true;
+  let res = await postToCloud({ action: 'clearSubmissions' });
+  if (res && res.status === 'error' && String(res.message || '').includes('未知的 POST action')) {
+    res = await postToCloud({ action: 'syncSubmissions', examData: examData, submissions: [] });
+  }
+  return handleCloudMutationResult(res, '❌ 清空雲端成績紀錄失敗，請稍後再試！');
+}
+
+async function deleteHistoryFromCloud(historyId) {
+  localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
+  if (!getActiveGasUrl()) return true;
+  let res = await postToCloud({ action: 'deleteHistory', historyId: historyId });
+  if (res && res.status === 'error' && String(res.message || '').includes('未知的 POST action')) {
+    res = await postToCloud({ action: 'syncHistory', historySessions: historySessions });
+  }
+  return handleCloudMutationResult(res, '❌ 刪除雲端歷史紀錄失敗，請稍後再試！');
 }
 
 // ==================== 試卷庫 (Exam Library) 儲存與管理 ====================
@@ -1212,15 +1313,17 @@ function loadSubmissions() {
   return [];
 }
 
-function saveSubmissionsToStorage(syncCloud = true) {
+async function saveSubmissionsToStorage(syncCloud = true) {
   localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
   if (syncCloud && getActiveGasUrl()) {
-    postToCloud({
+    const res = await postToCloud({
       action: 'syncSubmissions',
       examData: examData,
       submissions: submissions
     });
+    return handleCloudMutationResult(res, '❌ 成績同步至雲端失敗，請稍後再試！');
   }
+  return true;
 }
 
 function loadHistorySessions() {
@@ -1236,14 +1339,16 @@ function loadHistorySessions() {
   return [];
 }
 
-function saveHistorySessionsToStorage(syncCloud = true) {
+async function saveHistorySessionsToStorage(syncCloud = true) {
   localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
   if (syncCloud && getActiveGasUrl()) {
-    postToCloud({
+    const res = await postToCloud({
       action: 'syncHistory',
       historySessions: historySessions
     });
+    return handleCloudMutationResult(res, '❌ 歷史紀錄同步至雲端失敗，請稍後再試！');
   }
+  return true;
 }
 
 // 計算每題平均配分 (滿分100)
@@ -1259,22 +1364,16 @@ function switchRole(role) {
     return;
   }
 
-  const btnStudent = document.getElementById('btnRoleStudent');
-  const btnExaminer = document.getElementById('btnRoleExaminer');
   const studentSec = document.getElementById('studentSection');
   const examinerSec = document.getElementById('examinerSection');
 
   if (role === 'student') {
     document.body.classList.remove('examiner-mode');
-    if (btnStudent) btnStudent.classList.add('active');
-    if (btnExaminer) btnExaminer.classList.remove('active');
     if (studentSec) studentSec.classList.remove('hidden');
     if (examinerSec) examinerSec.classList.add('hidden');
     renderStudentLoginMeta();
   } else {
     document.body.classList.add('examiner-mode');
-    if (btnExaminer) btnExaminer.classList.add('active');
-    if (btnStudent) btnStudent.classList.remove('active');
     if (studentSec) studentSec.classList.add('hidden');
     if (examinerSec) examinerSec.classList.remove('hidden');
 
@@ -1419,7 +1518,7 @@ function updateExaminerLiveTimerDisplay() {
   }
 }
 
-function setExamOpenStatus(isOpen) {
+async function setExamOpenStatus(isOpen) {
   if (isOpen) {
     // 若已有他人正在進行測驗，阻擋開考
     if (examData.isExamOpen && !canCurrentUserManageActiveSession()) {
@@ -1443,7 +1542,8 @@ function setExamOpenStatus(isOpen) {
     const openNow = Date.now();
     const myId = getCurrentExaminerUserId() || 'SYSTEM_ADMIN';
     const myName = (currentExaminerProfile && currentExaminerProfile.displayName) || '考官';
-    // 若當前選中的試卷與目前活動的 examData 不同，確認套用選中的試卷
+    const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
+    // 若當前選中的試卷與目前活動的 examData 不同，確認套用選中的試卷並保留既有測驗連結 Token
     if (currentExam && examData.id !== currentExam.id) {
       const confirmSwitch = confirm(`確定要將目前選中的試卷【${currentExam.title}】（共 ${currentExam.questions.length} 題）設為本次測驗試卷並開放作答嗎？`);
       if (!confirmSwitch) return;
@@ -1458,6 +1558,7 @@ function setExamOpenStatus(isOpen) {
         ownerName: currentExam.ownerName || myName,
         startedByUserId: myId,
         startedByName: myName,
+        activeExamToken: prevExamSnapshot.activeExamToken || null,
         questions: JSON.parse(JSON.stringify(currentExam.questions || []))
       };
     } else {
@@ -1469,7 +1570,13 @@ function setExamOpenStatus(isOpen) {
       if (!examData.ownerName) examData.ownerName = myName;
     }
 
-    saveExamDataToStorage(true);
+    const ok = await saveExamDataToStorage(true);
+    if (!ok) {
+      examData = prevExamSnapshot;
+      localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+      refreshExaminerAllViews();
+      return;
+    }
     refreshExaminerAllViews();
     showToast(`🟢 已開始測驗！試卷【${examData.title || '未命名測驗'}】現已開放作答。`);
   } else {
@@ -1484,10 +1591,17 @@ function setExamOpenStatus(isOpen) {
     const isConfirmed = confirm('🔔 是否確定要結束作答並收卷？\n\n（結束後試卷將關閉，所有尚未交卷的考生將一律強制交卷）');
     if (!isConfirmed) return;
 
+    const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
     examData.isExamOpen = false;
     examData.openedAt = null;
     stopExaminerLiveTimer();
-    saveExamDataToStorage(true);
+    const ok = await saveExamDataToStorage(true);
+    if (!ok) {
+      examData = prevExamSnapshot;
+      localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+      refreshExaminerAllViews();
+      return;
+    }
     refreshExaminerAllViews();
     // 當考官將測驗設定為結束作答後，若當前有尚未交卷之考生，一律強制交卷
     if (activeSession && activeSession.isActive) {
@@ -1576,48 +1690,77 @@ async function handleStartExam(event) {
     return;
   }
 
-  // 開考前校驗隨機測驗 Token 時效
+  // 開考前校驗隨機測驗 Token 與試卷狀態（雲端模式合併為單一請求，避免全班同時開考觸發 3 倍併發）
   const urlParams = new URLSearchParams(window.location.search);
   const urlToken = (urlParams.get('token') || '').trim();
   if (!urlToken) {
     showLoginError('缺少有效隨機測驗憑證，請透過考官提供的測驗連結開啟！');
     return;
   }
-  const isTokenValid = await validateCurrentExamToken(urlToken);
-  if (!isTokenValid) {
-    showLoginError('測驗連結已失效或已逾期，無法開始作答！');
-    return;
-  }
 
-  // 若已連線雲端，開考前先向雲端拉取最新題庫、開放狀態並驗證考生姓名與 Email 是否已作答
+  const restoreStartBtn = () => {
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.innerHTML = `開始作答 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>`;
+    }
+  };
+
   const gasUrl = getActiveGasUrl();
   if (gasUrl) {
     if (startBtn) {
       startBtn.disabled = true;
       startBtn.textContent = '正在同步載入試卷...';
     }
-    await syncStateFromCloud(true);
     let cloudDuplicate = null;
     try {
-      const tokenQuery = urlToken ? `&token=${encodeURIComponent(urlToken)}` : '';
-      const checkRes = await fetch(`${gasUrl}?action=checkEmail&email=${encodeURIComponent(emailInput)}&name=${encodeURIComponent(nameInput)}${tokenQuery}&_t=${Date.now()}`);
-      const checkJson = await checkRes.json();
-      if (checkJson && checkJson.status === 'token_invalid') {
-        if (startBtn) {
-          startBtn.disabled = false;
-          startBtn.innerHTML = `進入全螢幕並開始作答 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>`;
-        }
-        showLoginError('測驗連結憑證無效或已逾期，無法開始作答！');
+      const res = await fetch(
+        `${gasUrl}?action=getExamState&examToken=${encodeURIComponent(urlToken)}&email=${encodeURIComponent(emailInput)}&name=${encodeURIComponent(nameInput)}&_t=${Date.now()}`
+      );
+      const json = await res.json();
+      if (!json || json.status !== 'success') {
+        restoreStartBtn();
+        showLoginError('⚠️ 無法連線至雲端測驗伺服器驗證測驗連結，請檢查網路連線並重試！');
         return;
       }
-      if (checkJson && checkJson.status === 'success' && checkJson.exists) {
-        cloudDuplicate = checkJson;
+      if (json.tokenStatus !== 'valid') {
+        restoreStartBtn();
+        if (json.tokenStatus === 'invalid') {
+          showTokenInvalidView('⚠️ 此測驗連結已失效！考官已重新生成新連結，先前連結已立即作廢。<br>請向考官索取最新測驗連結！');
+        } else if (json.tokenStatus === 'expired') {
+          showTokenInvalidView('⚠️ 此測驗連結已逾期失效（已超過本場次「試卷作答時間 + 15 分鐘」有效期限）！');
+        } else {
+          showTokenInvalidView('⚠️ 此測驗連結已失效或已遭考官停用！<br>目前無有效之測驗連結，請聯繫考官確認。');
+        }
+        return;
       }
-    } catch (e) { }
-    if (startBtn) {
-      startBtn.disabled = false;
-      startBtn.innerHTML = `進入全螢幕並開始作答 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>`;
+      hideTokenInvalidView();
+      applyCloudStatePayload(json, true, true, true);
+
+      if (json.duplicateCheck) {
+        if (json.duplicateCheck.exists) {
+          cloudDuplicate = json.duplicateCheck;
+        }
+      } else {
+        // 向下相容舊版 GAS 部署：若 getExamState 未附帶 duplicateCheck，補查 checkEmail
+        const checkRes = await fetch(
+          `${gasUrl}?action=checkEmail&email=${encodeURIComponent(emailInput)}&name=${encodeURIComponent(nameInput)}&token=${encodeURIComponent(urlToken)}&_t=${Date.now()}`
+        );
+        const checkJson = await checkRes.json();
+        if (checkJson && checkJson.status === 'token_invalid') {
+          restoreStartBtn();
+          showLoginError('測驗連結憑證無效或已逾期，無法開始作答！');
+          return;
+        }
+        if (checkJson && checkJson.status === 'success' && checkJson.exists) {
+          cloudDuplicate = checkJson;
+        }
+      }
+    } catch (e) {
+      restoreStartBtn();
+      showLoginError('⚠️ 無法連線至雲端測驗伺服器，請檢查網路連線後重試！');
+      return;
     }
+    restoreStartBtn();
     if (cloudDuplicate) {
       const timeNote = cloudDuplicate.submittedAt ? ` (${cloudDuplicate.submittedAt})` : '';
       if (cloudDuplicate.duplicateBy === 'both' || (cloudDuplicate.emailExists && cloudDuplicate.nameExists)) {
@@ -1627,6 +1770,12 @@ async function handleStartExam(event) {
       } else {
         showLoginError(`電子郵件「${emailInput}」已於本場次${timeNote}完成交卷，同一組 Email 限作答一次！`);
       }
+      return;
+    }
+  } else {
+    const isTokenValid = await validateCurrentExamToken(urlToken);
+    if (!isTokenValid) {
+      showLoginError('測驗連結已失效或已逾期，無法開始作答！');
       return;
     }
   }
@@ -1676,24 +1825,25 @@ async function handleStartExam(event) {
     [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
   }
 
-  // 初始化考試 Session
+  // 初始化考試 Session (記錄絕對截止時間 endTime，避免行動裝置背景降頻導致倒數漂移)
+  const startNow = Date.now();
+  const durationSeconds = (Number(examData.durationMinutes) || 60) * 60;
   activeSession = {
     isActive: true,
     studentName: nameInput,
     studentId: idInput,
     studentEmail: emailInput,
-    startTime: Date.now(),
-    remainingSeconds: (Number(examData.durationMinutes) || 60) * 60,
+    startTime: startNow,
+    endTime: startNow + durationSeconds * 1000,
+    remainingSeconds: durationSeconds,
     timerInterval: null,
     shuffledQuestions: shuffled,
     answers: {},
     warningCount: 0,
-    lastCheatTriggerAt: Date.now() // 給予剛進入全螢幕時的緩衝
+    lastCheatTriggerAt: startNow // 給予剛進入全螢幕時的緩衝
   };
 
   // 切換頂部導覽列為考試監控模式
-  const roleSwitcherEl = document.getElementById('roleSwitcher');
-  if (roleSwitcherEl) roleSwitcherEl.classList.add('hidden');
   document.getElementById('examLiveBar').classList.remove('hidden');
   document.body.classList.add('exam-mode'); // 手機版作答時精簡頂部列
   document.getElementById('liveStudentDisplay').textContent = idInput ? `${nameInput} (${idInput})` : nameInput;
@@ -1884,26 +2034,31 @@ function startCountdownTimer() {
     clearInterval(activeSession.timerInterval);
   }
 
-  updateTimerDisplay();
+  if (!activeSession.endTime) {
+    activeSession.endTime = Date.now() + Math.max(0, Number(activeSession.remainingSeconds) || 0) * 1000;
+  }
+
+  const syncRemainingFromClock = () => {
+    activeSession.remainingSeconds = Math.max(0, Math.ceil((activeSession.endTime - Date.now()) / 1000));
+    updateTimerDisplay();
+    if (activeSession.remainingSeconds <= 300) {
+      document.getElementById('liveTimerBox').classList.add('timer-urgent');
+    }
+    if (activeSession.remainingSeconds <= 0) {
+      clearInterval(activeSession.timerInterval);
+      activeSession.timerInterval = null;
+      finalizeExamSubmission('時間到自動交卷');
+    }
+  };
+
+  syncRemainingFromClock();
 
   activeSession.timerInterval = setInterval(() => {
     if (!activeSession.isActive) {
       clearInterval(activeSession.timerInterval);
       return;
     }
-
-    activeSession.remainingSeconds--;
-    updateTimerDisplay();
-
-    // 剩餘不到 5 分鐘時變紅字提醒
-    if (activeSession.remainingSeconds <= 300) {
-      document.getElementById('liveTimerBox').classList.add('timer-urgent');
-    }
-
-    if (activeSession.remainingSeconds <= 0) {
-      clearInterval(activeSession.timerInterval);
-      finalizeExamSubmission('時間到自動交卷');
-    }
+    syncRemainingFromClock();
   }, 1000);
 }
 
@@ -1928,6 +2083,8 @@ function startActiveExamStatusChecker() {
     return;
   }
 
+  let consecutiveClosedPolls = 0;
+
   activeExamStatusTimer = setInterval(async () => {
     if (!activeSession.isActive) {
       clearInterval(activeExamStatusTimer);
@@ -1943,33 +2100,38 @@ function startActiveExamStatusChecker() {
       return;
     }
 
-    // 2. 雲端狀態輕量化快速檢查 (每 6 秒非同步查詢雲端 isExamOpen)
+    // 2. 雲端狀態輕量化快速檢查 (每 6 秒非同步查詢雲端 isExamOpen，連續 2 次確認關閉/失效才強制交卷，防範暫態誤判)
     const gasUrl = getActiveGasUrl();
     if (!gasUrl || isCheckingExamStatus) return;
 
     isCheckingExamStatus = true;
     try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const urlToken = (urlParams.get('token') || '').trim();
+      const urlToken = getUrlExamToken();
       const tokenParam = urlToken ? `&token=${encodeURIComponent(urlToken)}` : '';
       const res = await fetch(`${gasUrl}?action=checkState${tokenParam}&_t=${Date.now()}`);
       const json = await res.json();
       if (json && json.status === 'success') {
-        if (json.isExamOpen === false || json.tokenStatus === 'invalid' || json.tokenStatus === 'expired' || json.tokenStatus === 'not_generated') {
-          clearInterval(activeExamStatusTimer);
-          activeExamStatusTimer = null;
-          examData.isExamOpen = false;
-          try {
-            const raw = localStorage.getItem(STORAGE_KEYS.EXAM_DATA);
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              parsed.isExamOpen = false;
-              localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(parsed));
+        const isClosedOrInvalid = (json.isExamOpen === false || json.tokenStatus === 'invalid' || json.tokenStatus === 'expired' || json.tokenStatus === 'not_generated');
+        if (isClosedOrInvalid) {
+          consecutiveClosedPolls += 1;
+          if (consecutiveClosedPolls >= 2) {
+            clearInterval(activeExamStatusTimer);
+            activeExamStatusTimer = null;
+            examData.isExamOpen = false;
+            try {
+              const raw = localStorage.getItem(STORAGE_KEYS.EXAM_DATA);
+              if (raw) {
+                const parsed = JSON.parse(raw);
+                parsed.isExamOpen = false;
+                localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(parsed));
+              }
+            } catch (e) { }
+            if (activeSession.isActive) {
+              finalizeExamSubmission('測驗結束強制交卷');
             }
-          } catch (e) { }
-          if (activeSession.isActive) {
-            finalizeExamSubmission('測驗結束強制交卷');
           }
+        } else {
+          consecutiveClosedPolls = 0;
         }
       }
     } catch (err) {
@@ -2085,7 +2247,7 @@ async function finalizeExamSubmission(statusReason) {
     activeExamStatusTimer = null;
   }
 
-  if (statusReason.includes('考官結束') || statusReason.includes('結束作答')) {
+  if (statusReason.includes('測驗結束') || statusReason.includes('考官結束') || statusReason.includes('結束作答')) {
     showToast('⚠️ 考官已結束本次測驗，系統已強制為您提交目前試卷！');
   }
 
@@ -2154,8 +2316,6 @@ async function finalizeExamSubmission(statusReason) {
 
   // 恢復頂部導覽列
   document.getElementById('examLiveBar').classList.add('hidden');
-  const roleSwitcherEl = document.getElementById('roleSwitcher');
-  if (roleSwitcherEl) roleSwitcherEl.classList.remove('hidden');
   document.body.classList.remove('exam-mode');
 
   // 顯示交卷完成憑證畫面 (不顯示分數與標準答案)
@@ -2170,7 +2330,7 @@ async function finalizeExamSubmission(statusReason) {
     iconWrap.classList.add('forced');
     titleEl.textContent = '測驗已遭系統強制終止並自動交卷';
     subEl.textContent = '因系統偵測到您離開作答畫面達 3 次，已依防作弊規定立即終止測驗並鎖定目前已填寫之答案。考試結束後將寄送成績單至您的信箱。';
-  } else if (statusReason.includes('考官結束') || statusReason.includes('結束作答')) {
+  } else if (statusReason.includes('測驗結束') || statusReason.includes('考官結束') || statusReason.includes('結束作答')) {
     iconWrap.classList.add('forced');
     titleEl.textContent = '考官已結束本次測驗並強制交卷';
     subEl.textContent = '考官已結束本次測驗作答權限，系統已為您強制提交目前已作答之答案。考試成績將由考官另行寄送通知至您的電子信箱。';
@@ -2189,45 +2349,74 @@ async function finalizeExamSubmission(statusReason) {
   document.getElementById('receiptStatus').textContent = record.status;
   document.getElementById('receiptTimestamp').textContent = record.submittedAt;
 
-  const cloudStatusEl = document.getElementById('receiptCloudStatus');
+  const retryBtn = document.getElementById('btnRetrySubmitUpload');
+  if (retryBtn) retryBtn.classList.add('hidden');
+
   if (getActiveGasUrl()) {
-    cloudStatusEl.textContent = '🔄 正在同步上傳...';
-    const cloudRes = await postToCloud({
+    lastPendingSubmissionPayload = {
       action: 'submitExam',
       examToken: getUrlExamToken(),
       record: record
-    });
-    if (cloudRes && (cloudRes.status === 'success' || cloudRes.status === 'duplicate')) {
-      cloudStatusEl.innerHTML = '<span style="color:var(--primary);">✅ 已成功上傳</span>';
-      // 同步後端生成的權威 submissionId 與交卷時間戳 (H1)
-      if (cloudRes.submissionId) {
-        record.id = cloudRes.submissionId;
-      }
-      if (cloudRes.submittedAt) {
-        record.submittedAt = cloudRes.submittedAt;
-        document.getElementById('receiptTimestamp').textContent = record.submittedAt;
-      }
-      // 若後端完成客觀權威評分，同步更新本機端分數與作答明細
-      if (cloudRes.record) {
-        record.score = cloudRes.record.score;
-        record.correctCount = cloudRes.record.correctCount;
-        record.totalQuestions = cloudRes.record.totalQuestions;
-        record.answerDetails = cloudRes.record.answerDetails;
-      }
-      localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
-    } else if (cloudRes && (cloudRes.status === 'token_invalid' || cloudRes.status === 'token_expired')) {
-      cloudStatusEl.innerHTML = `<span style="color:var(--danger);">❌ ${escapeHtml(cloudRes.message || '測驗連結憑證無效或已逾期')}</span>`;
-    } else {
-      cloudStatusEl.innerHTML = '<span style="color:var(--accent-dark);">⚠️ 已儲存於本機 (雲端連線逾時)</span>';
-    }
+    };
+    await uploadSubmissionRecord(lastPendingSubmissionPayload, record);
   } else {
-    cloudStatusEl.textContent = '已儲存於本機瀏覽器';
+    lastPendingSubmissionPayload = null;
+    document.getElementById('receiptCloudStatus').textContent = '已儲存於本機瀏覽器';
   }
 
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+async function uploadSubmissionRecord(submitPayload, record) {
+  const cloudStatusEl = document.getElementById('receiptCloudStatus');
+  const retryBtn = document.getElementById('btnRetrySubmitUpload');
+  if (cloudStatusEl) cloudStatusEl.textContent = '🔄 正在同步上傳...';
+  if (retryBtn) {
+    retryBtn.disabled = true;
+    retryBtn.classList.add('hidden');
+  }
+
+  const cloudRes = await postToCloud(submitPayload, 3);
+  if (cloudRes && cloudRes.status === 'success') {
+    lastPendingSubmissionPayload = null;
+    if (cloudStatusEl) cloudStatusEl.innerHTML = '<span style="color:var(--primary);">✅ 已成功上傳</span>';
+    if (cloudRes.submissionId) record.id = cloudRes.submissionId;
+    if (cloudRes.submittedAt) {
+      record.submittedAt = cloudRes.submittedAt;
+      const tsEl = document.getElementById('receiptTimestamp');
+      if (tsEl) tsEl.textContent = record.submittedAt;
+    }
+    localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+  } else if (cloudRes && cloudRes.status === 'duplicate') {
+    lastPendingSubmissionPayload = null;
+    if (cloudStatusEl) {
+      cloudStatusEl.innerHTML = `<span style="color:var(--danger);">❌ 上傳遭拒：${escapeHtml(cloudRes.message || '此姓名或 Email 已於本場次交卷，請聯繫考官確認')}</span>`;
+    }
+  } else if (cloudRes && (cloudRes.status === 'token_invalid' || cloudRes.status === 'token_expired' || cloudRes.status === 'closed')) {
+    lastPendingSubmissionPayload = null;
+    if (cloudStatusEl) {
+      cloudStatusEl.innerHTML = `<span style="color:var(--danger);">❌ ${escapeHtml(cloudRes.message || '測驗已關閉或連結憑證已逾期')}</span>`;
+    }
+  } else {
+    if (cloudStatusEl) {
+      cloudStatusEl.innerHTML = '<span style="color:var(--accent-dark);">⚠️ 雲端上傳逾時或繁忙（已暫存於本機，請點擊下方按鈕重試）</span>';
+    }
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.classList.remove('hidden');
+    }
+  }
+}
+
+async function retryLastSubmissionUpload() {
+  if (!lastPendingSubmissionPayload || !lastPendingSubmissionPayload.record) return;
+  await uploadSubmissionRecord(lastPendingSubmissionPayload, lastPendingSubmissionPayload.record);
+}
+
 function resetToStudentHome() {
+  lastPendingSubmissionPayload = null;
+  const retryBtn = document.getElementById('btnRetrySubmitUpload');
+  if (retryBtn) retryBtn.classList.add('hidden');
   document.getElementById('studentStartForm').reset();
   document.getElementById('studentLoginError').classList.add('hidden');
   document.getElementById('studentResultView').classList.add('hidden');
@@ -2235,112 +2424,6 @@ function resetToStudentHome() {
 }
 
 // ==================== 考官端驗證與管理後台 ====================
-// 純 JavaScript SHA-256 備援實作 (確保在任何環境、協定或舊版瀏覽器皆可穩定計算雜湊)
-function sha256Fallback(ascii) {
-  function rightRotate(value, amount) {
-    return (value >>> amount) | (value << (32 - amount));
-  }
-  const mathPow = Math.pow;
-  const maxWord = mathPow(2, 32);
-  const lengthProperty = 'length';
-  let i, j;
-  let result = '';
-
-  const words = [];
-  const asciiBitLength = ascii[lengthProperty] * 8;
-
-  let hash = [];
-  const k = [];
-  let primeCounter = 0;
-
-  const isComposite = {};
-  for (let candidate = 2; primeCounter < 64; candidate++) {
-    if (!isComposite[candidate]) {
-      for (i = 0; i < 313; i += candidate) {
-        isComposite[i] = candidate;
-      }
-      hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
-      k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
-    }
-  }
-
-  hash = hash.slice(0, 8);
-
-  ascii += '\x80';
-  while (ascii[lengthProperty] % 64 - 56) ascii += '\x00';
-  for (i = 0; i < ascii[lengthProperty]; i++) {
-    j = ascii.charCodeAt(i);
-    words[i >> 2] |= j << ((3 - i) % 4) * 8;
-  }
-  words[words[lengthProperty]] = ((asciiBitLength / maxWord) | 0);
-  words[words[lengthProperty]] = (asciiBitLength) | 0;
-
-  for (j = 0; j < words[lengthProperty];) {
-    const w = words.slice(j, j += 16);
-    const oldHash = hash;
-    hash = hash.slice(0, 8);
-
-    for (i = 0; i < 64; i++) {
-      const i2 = i + j;
-      const w15 = w[i - 15], w2 = w[i - 2];
-      const a = hash[0], e = hash[4];
-      const temp1 = hash[7]
-        + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25))
-        + ((e & hash[5]) ^ ((~e) & hash[6]))
-        + k[i]
-        + (w[i] = (i < 16) ? w[i] : (
-          w[i - 16]
-          + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3))
-          + w[i - 7]
-          + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))
-        ) | 0
-        );
-      const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22))
-        + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
-
-      hash = [(temp1 + temp2) | 0].concat(hash);
-      hash[4] = (hash[4] + temp1) | 0;
-    }
-
-    for (i = 0; i < 8; i++) {
-      hash[i] = (hash[i] + oldHash[i]) | 0;
-    }
-  }
-
-  for (i = 0; i < 8; i++) {
-    for (j = 3; j + 1; j--) {
-      const b = (hash[i] >> (j * 8)) & 255;
-      result += ((b < 16) ? '0' : '') + b.toString(16);
-    }
-  }
-  return result;
-}
-
-async function hashWithSalt(salt, value) {
-  const salted = `${salt}:${value}`;
-  if (window.crypto && window.crypto.subtle && typeof TextEncoder !== 'undefined') {
-    try {
-      const enc = new TextEncoder();
-      const data = enc.encode(salted);
-      const hashBuf = await crypto.subtle.digest('SHA-256', data);
-      const hashArr = Array.from(new Uint8Array(hashBuf));
-      return hashArr.map(b => b.toString(16).padStart(2, '0')).join('');
-    } catch (e) {
-      console.warn('crypto.subtle 失敗，切換至純 JS 雜湊', e);
-    }
-  }
-  return sha256Fallback(salted);
-}
-
-async function hashExaminerPin(pin) {
-  return hashWithSalt('LOCAL_CUSTOM_SALT', pin);
-}
-
-function getStoredExaminerPinHash() {
-  localStorage.removeItem(STORAGE_KEYS.EXAMINER_PIN_HASH);
-  return '';
-}
-
 // ==================== Cloudflare Turnstile (Verify Visitors Without CAPTCHA) ====================
 function getActiveTurnstileSiteKey() {
   return String(TURNSTILE_SITE_KEY || '').trim();
@@ -2719,7 +2802,7 @@ async function handlePinLogin(event) {
   const usernameInputEl = document.getElementById('examinerUsernameInput');
   const pinInputEl = document.getElementById('examinerPinInput');
   const usernameInput = (usernameInputEl ? usernameInputEl.value : '').trim();
-  const pinInput = (pinInputEl ? pinInputEl.value : '').trim();
+  const pinInput = pinInputEl ? pinInputEl.value : '';
   const errBox = document.getElementById('pinErrorMsg');
   const loadingBar = document.getElementById('pinLoadingBar');
   const pinBtn = document.getElementById('pinSubmitBtn') || document.querySelector('#pinForm button[type="submit"]');
@@ -2975,16 +3058,12 @@ function resetExaminerClientState() {
     openedErrorReviewWindows = [];
   }
 
-  // 3. 關閉考官端可能開啟中的浮動視窗 (Modal) 並清空個人作答明細內容
-  const examinerModals = ['studentDetailModal', 'addQuestionModal', 'archiveSessionModal', 'imageLightboxModal'];
+  // 3. 關閉考官端可能開啟中的浮動視窗 (Modal)
+  const examinerModals = ['addQuestionModal', 'archiveSessionModal', 'imageLightboxModal'];
   examinerModals.forEach(id => {
     const el = document.getElementById(id);
     if (el) el.classList.add('hidden');
   });
-  const detailModalTitle = document.getElementById('detailModalTitle');
-  if (detailModalTitle) detailModalTitle.textContent = '';
-  const detailModalBody = document.getElementById('detailModalBody');
-  if (detailModalBody) detailModalBody.innerHTML = '';
 
   // 4. 清空前一位考官在記憶體與本機儲存中的敏感試卷庫、題庫、當場成績與歷史紀錄
   historySessions = [];
@@ -2997,6 +3076,7 @@ function resetExaminerClientState() {
   adminUsersCache = [];
   lastCloudUpdatedAt = '';
   lastCloudSyncExaminer = false;
+  lastRenderedShareQrUrl = '';
 
   try {
     localStorage.removeItem(STORAGE_KEYS.HISTORY_SESSIONS);
@@ -3050,8 +3130,6 @@ function logoutExaminer(reason) {
   isExaminerAuthenticated = false;
   currentExaminerAuthToken = '';
   currentExaminerProfile = null;
-  isGasUrlUnlockedBySecret = false;
-  gasSecretClickCount = 0;
   stopExaminerLiveTimer();
   resetExaminerClientState();
   updateCloudStatusUI();
@@ -3099,9 +3177,9 @@ async function handleUpdateExaminerPin(event) {
   const confirmPinEl = document.getElementById('confirmExaminerPinInput');
   const alertBox = document.getElementById('updatePinAlertBox');
 
-  const currentPassword = (currentPwEl ? currentPwEl.value : '').trim();
-  const newPassword = (newPinEl ? newPinEl.value : '').trim();
-  const confirmPassword = (confirmPinEl ? confirmPinEl.value : '').trim();
+  const currentPassword = currentPwEl ? currentPwEl.value : '';
+  const newPassword = newPinEl ? newPinEl.value : '';
+  const confirmPassword = confirmPinEl ? confirmPinEl.value : '';
 
   function showPinAlert(msg, type) {
     if (!alertBox) {
@@ -3286,10 +3364,6 @@ async function handleUpdateOwnOrganization(event) {
   }
   showOrgAlert(res.message || `✅ 服務單位已成功更新為「${newOrg}」！`, 'success');
   showToast('✅ 服務單位已成功更新！');
-}
-
-async function handleResetExaminerPin() {
-  alert('💡 若忘記密碼，請登出後於登入畫面點擊「❓ 忘記密碼」，透過帳號、西元出生年月日與 Email 驗證重設密碼。');
 }
 
 // ==================== 管理員專屬：考官註冊審核 & 成員管理 ====================
@@ -3488,15 +3562,14 @@ async function handleAdminUpdateUser(targetUserId, displayName, updates) {
 async function handleAdminResetUserPassword(targetUserId, username, displayName) {
   const newPassword = prompt(`請為考官【${displayName} (${username})】輸入新的登入密碼：\n\n（密碼長度須為 8~64 碼，且同時包含大寫英文、小寫英文與數字）`, '');
   if (newPassword === null) return;
-  const cleanPw = newPassword.trim();
-  if (!isStrongPasswordClient(cleanPw)) {
+  if (!isStrongPasswordClient(newPassword)) {
     alert('⚠️ 密碼格式不符！長度須至少 8 碼，且必須同時包含「大寫英文」、「小寫英文」及「數字」！');
     return;
   }
   const res = await postToCloud({
     action: 'adminResetUserPassword',
     targetUserId,
-    newPassword: cleanPw
+    newPassword: newPassword
   });
   if (res && res.status === 'success') {
     if (Array.isArray(res.users)) adminUsersCache = res.users;
@@ -3626,7 +3699,7 @@ function handleSelectExamFromLibrary(examId) {
   }
 }
 
-function handleCreateNewExamPaper() {
+async function handleCreateNewExamPaper() {
   const defaultTitle = `新試卷 ${examLibrary.length + 1}`;
   const inputTitle = prompt('請輸入新試卷名稱：', defaultTitle);
   if (inputTitle === null) return;
@@ -3656,7 +3729,11 @@ function handleCreateNewExamPaper() {
   };
   examLibrary.push(newExam);
   currentSelectedExamId = newExam.id;
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(newExam, { syncActiveExam: false });
+  if (!ok) {
+    refreshExaminerAllViews();
+    return;
+  }
   refreshExaminerAllViews();
   showToast(`➕ 已建立新試卷「${title}」！您可直接開始新增考題或自左側匯入 Excel。`);
 }
@@ -3681,7 +3758,7 @@ function guardActiveExamEditing(exam, actionLabel = '異動此試卷') {
   return true;
 }
 
-function handleRenameExamPaper() {
+async function handleRenameExamPaper() {
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
   if (guardActiveExamEditing(currentExam, '重新命名')) return;
@@ -3702,17 +3779,19 @@ function handleRenameExamPaper() {
   currentExam.title = trimmed;
   currentExam.updatedAt = new Date().toISOString();
 
-  if (examData.id === currentExam.id) {
+  const isSyncActive = (examData.id === currentExam.id);
+  if (isSyncActive) {
     examData.title = trimmed;
-    saveExamDataToStorage(true);
   }
 
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
   refreshExaminerAllViews();
-  showToast(`✏️ 試卷已重新命名為「${trimmed}」！`);
+  if (ok) {
+    showToast(`✏️ 試卷已重新命名為「${trimmed}」！`);
+  }
 }
 
-function handleDeleteExamPaper() {
+async function handleDeleteExamPaper() {
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) {
     alert('⚠️ 您目前尚未擁有任何試卷可刪除！');
@@ -3734,28 +3813,35 @@ function handleDeleteExamPaper() {
     return;
   }
 
-  examLibrary = examLibrary.filter(e => e.id !== currentExam.id);
+  const deletedId = currentExam.id;
+  const deletedTitle = currentExam.title;
+  examLibrary = examLibrary.filter(e => e.id !== deletedId);
   const nextExam = getCurrentSelectedExam();
   currentSelectedExamId = nextExam ? nextExam.id : '';
 
-  if (examData.id === currentExam.id) {
+  if (examData.id === deletedId) {
     if (nextExam) {
       examData = {
         ...nextExam,
-        isExamOpen: false
+        isExamOpen: false,
+        activeExamToken: examData.activeExamToken || null
       };
     } else {
       examData = JSON.parse(JSON.stringify(DEFAULT_EXAM_DATA));
     }
-    saveExamDataToStorage(true);
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
   }
 
-  saveExamLibraryToStorage(true);
+  const ok = await deleteExamFromCloud(deletedId);
+  const afterExam = getCurrentSelectedExam();
+  currentSelectedExamId = afterExam ? afterExam.id : '';
   refreshExaminerAllViews();
-  showToast(`🗑️ 已自試卷庫中刪除試卷「${currentExam.title}」！`);
+  if (ok) {
+    showToast(`🗑️ 已自試卷庫中刪除試卷「${deletedTitle}」！`);
+  }
 }
 
-function handleApplyAsActiveExam() {
+async function handleApplyAsActiveExam() {
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
   if (!canCurrentUserModifyExam(currentExam)) {
@@ -3781,12 +3867,14 @@ function handleApplyAsActiveExam() {
       `⚠️ 切換測驗試卷前提醒：\n目前場次已有 ${submissions.length} 位考生的交卷成績！\n\n是否先將當前場次的考生成績封存為「歷次測驗紀錄」並清空當前名單？`
     );
     if (shouldArchive) {
-      createAndSaveHistorySession(`${examData.title || '未命名測驗'}`, true);
+      const archived = await createAndSaveHistorySession(`${examData.title || '未命名測驗'}`, true);
+      if (!archived) return;
     }
   }
 
   const myId = getCurrentExaminerUserId() || 'SYSTEM_ADMIN';
   const myName = (currentExaminerProfile && currentExaminerProfile.displayName) || '考官';
+  const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
   examData = {
     id: currentExam.id,
     title: currentExam.title,
@@ -3795,10 +3883,17 @@ function handleApplyAsActiveExam() {
     ownerId: currentExam.ownerId || myId,
     ownerName: currentExam.ownerName || myName,
     isExamOpen: false,
+    activeExamToken: prevExamSnapshot.activeExamToken || null,
     questions: JSON.parse(JSON.stringify(currentExam.questions || []))
   };
 
-  saveExamDataToStorage(true);
+  const ok = await saveExamDataToStorage(true);
+  if (!ok) {
+    examData = prevExamSnapshot;
+    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
+    refreshExaminerAllViews();
+    return;
+  }
   refreshExaminerAllViews();
   showToast(`✅ 已將試卷【${currentExam.title}】設為當前測驗試卷（目前為關閉狀態，確認無誤後可點擊上方開放作答）！`);
 }
@@ -3833,13 +3928,18 @@ function setupExamMetaAutoSync() {
       libSelect.selectedOptions[0].textContent = `${currentExam.title || '未命名試卷'} (${(currentExam.questions || []).length} 題)${statusMark}`;
     }
 
-    if (examData.id === currentExam.id) {
+    const isSyncActive = (examData.id === currentExam.id);
+    if (isSyncActive) {
       examData.title = currentExam.title;
       examData.examDate = currentExam.examDate;
       examData.durationMinutes = currentExam.durationMinutes;
-      saveExamDataToStorage(pushCloud);
+      localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
     }
-    saveExamLibraryToStorage(pushCloud);
+    if (pushCloud) {
+      upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
+    } else {
+      localStorage.setItem(STORAGE_KEYS.EXAM_LIBRARY, JSON.stringify(examLibrary));
+    }
   };
 
   [titleInput, dateInput, durationInput].forEach(el => {
@@ -4020,7 +4120,7 @@ function renderExaminerQuestionTab() {
   });
 }
 
-function saveExamMetadata(event) {
+async function saveExamMetadata(event) {
   event.preventDefault();
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
@@ -4032,19 +4132,21 @@ function saveExamMetadata(event) {
   currentExam.durationMinutes = rawDuration === '' ? '' : Math.max(1, Number(rawDuration) || 60);
   currentExam.updatedAt = new Date().toISOString();
 
-  if (examData.id === currentExam.id) {
+  const isSyncActive = (examData.id === currentExam.id);
+  if (isSyncActive) {
     examData.title = currentExam.title;
     examData.examDate = currentExam.examDate;
     examData.durationMinutes = currentExam.durationMinutes;
-    saveExamDataToStorage(true);
   }
 
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
   refreshExaminerAllViews();
-  showImportAlert(`已成功儲存試卷【${currentExam.title}】的設定並同步至試卷資料庫！`, 'success');
+  if (ok) {
+    showImportAlert(`已成功儲存試卷【${currentExam.title}】的設定並同步至試卷資料庫！`, 'success', 'metaAlertBox');
+  }
 }
 
-function deleteQuestion(qId) {
+async function deleteQuestion(qId) {
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
   if (guardActiveExamEditing(currentExam, '刪除題目')) return;
@@ -4059,18 +4161,18 @@ function deleteQuestion(qId) {
   });
   currentExam.updatedAt = new Date().toISOString();
 
-  if (examData.id === currentExam.id) {
+  const isSyncActive = (examData.id === currentExam.id);
+  if (isSyncActive) {
     examData.questions = currentExam.questions;
     if (examData.questions.length === 0) {
       examData.isExamOpen = false;
     }
-    saveExamDataToStorage(true);
   }
-  saveExamLibraryToStorage(true);
+  await upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
   refreshExaminerAllViews();
 }
 
-function clearAllQuestions() {
+async function clearAllQuestions() {
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
   if (guardActiveExamEditing(currentExam, '清空全部題目')) return;
@@ -4081,15 +4183,17 @@ function clearAllQuestions() {
   currentExam.questions = [];
   currentExam.updatedAt = new Date().toISOString();
 
-  if (examData.id === currentExam.id) {
+  const isSyncActive = (examData.id === currentExam.id);
+  if (isSyncActive) {
     examData.questions = [];
     examData.isExamOpen = false;
-    saveExamDataToStorage(true);
   }
 
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
   refreshExaminerAllViews();
-  showImportAlert(`已清空試卷「${currentExam.title}」中的所有題目。`, 'success');
+  if (ok) {
+    showImportAlert(`已清空試卷「${currentExam.title}」中的所有題目。`, 'success');
+  }
 }
 
 function setModalMultiScoreRule(rule) {
@@ -4448,7 +4552,7 @@ async function uploadQuestionImageFile(file, customFileName) {
   reader.readAsDataURL(file);
 }
 
-function handleSaveNewQuestion(event) {
+async function handleSaveNewQuestion(event) {
   event.preventDefault();
   const currentExam = getCurrentSelectedExam();
   if (!currentExam) return;
@@ -4481,6 +4585,7 @@ function handleSaveNewQuestion(event) {
 
   if (editingQuestionId !== null) {
     const targetQ = currentExam.questions.find(q => q.id === editingQuestionId);
+    let shouldRegrade = false;
     if (targetQ) {
       const prevAns = normalizeAnswerString(targetQ.answer);
       const prevRule = targetQ.multiScoreRule || '';
@@ -4492,37 +4597,45 @@ function handleSaveNewQuestion(event) {
       targetQ.multiScoreRule = multiScoreRule;
       targetQ.imageUrl = imgUrl;
 
-      // 若目前選取的試卷恰為當前進行中的測驗且已有考生交卷，考官修改答案或得分規則時同步重算考生成績
-      if (examData.id === currentExam.id && (prevAns !== ans || prevRule !== multiScoreRule) && submissions.length > 0) {
-        const totalQ = examData.questions.length;
-        submissions.forEach(sub => {
-          if (sub.answerDetails && sub.answerDetails[targetQ.id]) {
-            const d = sub.answerDetails[targetQ.id];
-            d.correctAnswer = ans;
-            d.isCorrect = evaluateQuestionCorrectness(targetQ, d.selected);
-          }
-          let newCorrectCount = 0;
-          examData.questions.forEach(q => {
-            const detail = sub.answerDetails ? sub.answerDetails[q.id] : null;
-            if (detail && detail.isCorrect) newCorrectCount++;
+      // 若目前選取的試卷恰為當前場次且更改了正解或得分規則，同步由伺服器端重算最新交卷成績（避免覆蓋併發新交卷）
+      if (examData.id === currentExam.id && (prevAns !== ans || prevRule !== multiScoreRule)) {
+        shouldRegrade = true;
+        if (!getActiveGasUrl() && submissions.length > 0) {
+          const totalQ = currentExam.questions.length;
+          submissions.forEach(sub => {
+            if (sub.answerDetails && sub.answerDetails[targetQ.id]) {
+              const d = sub.answerDetails[targetQ.id];
+              d.correctAnswer = ans;
+              d.isCorrect = evaluateQuestionCorrectness(targetQ, d.selected);
+            }
+            let newCorrectCount = 0;
+            currentExam.questions.forEach(q => {
+              const detail = sub.answerDetails ? sub.answerDetails[q.id] : null;
+              if (detail && detail.isCorrect) newCorrectCount++;
+            });
+            sub.correctCount = newCorrectCount;
+            sub.totalQuestions = totalQ;
+            sub.score = totalQ > 0 ? Number(((newCorrectCount / totalQ) * 100).toFixed(1)) : 0;
           });
-          sub.correctCount = newCorrectCount;
-          sub.totalQuestions = totalQ;
-          sub.score = totalQ > 0 ? Number(((newCorrectCount / totalQ) * 100).toFixed(1)) : 0;
-        });
-        saveSubmissionsToStorage(true);
+          localStorage.setItem(STORAGE_KEYS.SUBMISSIONS, JSON.stringify(submissions));
+        }
       }
     }
 
     currentExam.updatedAt = new Date().toISOString();
-    if (examData.id === currentExam.id) {
+    const isSyncActive = (examData.id === currentExam.id);
+    if (isSyncActive) {
       examData.questions = currentExam.questions;
-      saveExamDataToStorage(true);
     }
-    saveExamLibraryToStorage(true);
+    const ok = await upsertExamToCloud(currentExam, {
+      syncActiveExam: isSyncActive,
+      regradeActiveSubmissions: shouldRegrade
+    });
     closeAddQuestionModal();
     refreshExaminerAllViews();
-    showImportAlert(`已成功更新試卷【${currentExam.title}】內容並同步至試卷庫！`, 'success');
+    if (ok) {
+      showImportAlert(`已成功更新試卷【${currentExam.title}】內容並同步至試卷庫！`, 'success');
+    }
     return;
   }
 
@@ -4539,14 +4652,16 @@ function handleSaveNewQuestion(event) {
   });
   currentExam.updatedAt = new Date().toISOString();
 
-  if (examData.id === currentExam.id) {
+  const isSyncActive = (examData.id === currentExam.id);
+  if (isSyncActive) {
     examData.questions = currentExam.questions;
-    saveExamDataToStorage(true);
   }
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(currentExam, { syncActiveExam: isSyncActive });
   closeAddQuestionModal();
   refreshExaminerAllViews();
-  showImportAlert(`已新增第 ${newId} 題至試卷【${currentExam.title}】！`, 'success');
+  if (ok) {
+    showImportAlert(`已新增第 ${newId} 題至試卷【${currentExam.title}】！`, 'success');
+  }
 }
 
 // ==================== Excel 範本匯入與解析 ====================
@@ -4599,7 +4714,7 @@ function processExcelFile(file) {
   reader.readAsArrayBuffer(file);
 }
 
-function parseTemplateRows(rows, fileName) {
+async function parseTemplateRows(rows, fileName) {
   if (!rows || rows.length === 0) {
     showImportAlert('檔案內容空白或格式不符！', 'danger');
     return;
@@ -4681,7 +4796,8 @@ function parseTemplateRows(rows, fileName) {
           `提醒：當前場次已有 ${submissions.length} 位考生的交卷成績！\n\n是否先將當前場次的考生成績封存為「歷次測驗紀錄」並清空當前名單？`
         );
         if (shouldArchive) {
-          createAndSaveHistorySession(`${examData.title || '未命名測驗'}`, true);
+          const archived = await createAndSaveHistorySession(`${examData.title || '未命名測驗'}`, true);
+          if (!archived) return;
         }
       }
 
@@ -4689,14 +4805,16 @@ function parseTemplateRows(rows, fileName) {
       existingExam.updatedAt = new Date().toISOString();
       currentSelectedExamId = existingExam.id;
 
-      if (examData.id === existingExam.id) {
+      const isSyncActive = (examData.id === existingExam.id);
+      if (isSyncActive) {
         examData.questions = parsedQuestions;
-        saveExamDataToStorage(true);
       }
 
-      saveExamLibraryToStorage(true);
+      const ok = await upsertExamToCloud(existingExam, { syncActiveExam: isSyncActive });
       refreshExaminerAllViews();
-      showImportAlert(`已成功覆蓋更新試卷「${fileBaseTitle}」！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+      if (ok) {
+        showImportAlert(`已成功覆蓋更新試卷「${fileBaseTitle}」！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+      }
       return;
     } else {
       // 另存為新試卷
@@ -4724,9 +4842,11 @@ function parseTemplateRows(rows, fileName) {
       };
       examLibrary.push(newExam);
       currentSelectedExamId = newExam.id;
-      saveExamLibraryToStorage(true);
+      const ok = await upsertExamToCloud(newExam, { syncActiveExam: false });
       refreshExaminerAllViews();
-      showImportAlert(`已將題目另存為新試卷「${newTitle}」！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+      if (ok) {
+        showImportAlert(`已將題目另存為新試卷「${newTitle}」！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+      }
       return;
     }
   }
@@ -4750,9 +4870,11 @@ function parseTemplateRows(rows, fileName) {
   };
   examLibrary.push(newExam);
   currentSelectedExamId = newExam.id;
-  saveExamLibraryToStorage(true);
+  const ok = await upsertExamToCloud(newExam, { syncActiveExam: false });
   refreshExaminerAllViews();
-  showImportAlert(`成功自「${fileName}」匯入新試卷「${fileBaseTitle}」至試卷庫！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+  if (ok) {
+    showImportAlert(`成功自「${fileName}」匯入新試卷「${fileBaseTitle}」至試卷庫！共讀取 ${parsedQuestions.length} 題有效題目。`, 'success');
+  }
 }
 
 function parseOptionsString(rawStr) {
@@ -4787,13 +4909,12 @@ function parseOptionsString(rawStr) {
   return result;
 }
 
-function showImportAlert(msg, type) {
-  const boxes = document.querySelectorAll('#importAlertBox');
-  boxes.forEach(box => {
-    box.textContent = msg;
-    box.className = `alert alert-${type === 'danger' ? 'danger' : 'success'}`;
-    box.classList.remove('hidden');
-  });
+function showImportAlert(msg, type, targetId = 'importAlertBox') {
+  const box = document.getElementById(targetId) || document.getElementById('importAlertBox');
+  if (!box) return;
+  box.textContent = msg;
+  box.className = `alert alert-${type === 'danger' ? 'danger' : 'success'}`;
+  box.classList.remove('hidden');
 }
 
 function downloadSampleExcel(event) {
@@ -4895,67 +5016,7 @@ function getSessionDataById(sessionId) {
   };
 }
 
-function viewStudentDetail(sessionId, subId) {
-  const sessionObj = getSessionDataById(sessionId);
-  if (!sessionObj) return;
-
-  const sub = sessionObj.submissions.find(s => s.id === subId);
-  if (!sub) return;
-
-  document.getElementById('detailModalTitle').textContent = `${sub.studentName}${sub.studentId ? ` (${sub.studentId})` : ''} - 作答明細 (${sub.score} 分)`;
-  const body = document.getElementById('detailModalBody');
-
-  let rowsHtml = '';
-  sessionObj.questions.forEach((q, idx) => {
-    const d = sub.answerDetails ? sub.answerDetails[q.id] : null;
-    const picked = d ? d.selected : '未作答';
-    const isCorrect = d ? d.isCorrect : false;
-    const badge = isCorrect
-      ? `<span class="badge badge-teal">✔ 答對</span>`
-      : `<span class="badge badge-danger">✘ 答錯</span>`;
-
-    rowsHtml += `
-      <tr>
-        <td>第 ${idx + 1} 題</td>
-        <td>${escapeHtml(q.question)}</td>
-        <td><strong>${escapeHtml(picked)}</strong></td>
-        <td><strong style="color:var(--primary);">${escapeHtml(q.answer)}</strong></td>
-        <td>${badge}</td>
-      </tr>
-    `;
-  });
-
-  body.innerHTML = `
-    <div style="margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-      <span class="text-muted text-sm">電子信箱：<strong>${escapeHtml(sub.studentEmail || '未填寫')}</strong>｜交卷時間：${escapeHtml(sub.submittedAt)}</span>
-      <button type="button" class="btn btn-primary btn-sm js-send-single-email-btn">📧 寄送此考生成績單 Email</button>
-    </div>
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th style="width:80px;">題號</th>
-          <th>題目</th>
-          <th style="width:90px;">考生作答</th>
-          <th style="width:90px;">標準答案</th>
-          <th style="width:90px;">結果</th>
-        </tr>
-      </thead>
-      <tbody>${rowsHtml}</tbody>
-    </table>
-  `;
-  const sendEmailBtn = body.querySelector('.js-send-single-email-btn');
-  if (sendEmailBtn) {
-    sendEmailBtn.addEventListener('click', () => sendSingleScoreEmail(sessionId, sub.id));
-  }
-
-  document.getElementById('studentDetailModal').classList.remove('hidden');
-}
-
-function closeStudentDetailModal() {
-  document.getElementById('studentDetailModal').classList.add('hidden');
-}
-
-function deleteSingleSubmission(subId, sessionId = 'CURRENT') {
+async function deleteSingleSubmission(subId, sessionId = 'CURRENT') {
   if (sessionId === 'CURRENT') {
     if (!canCurrentUserViewCurrentSession()) {
       alert('⛔ 權限限制：您無法刪除他人測驗場次的考生紀錄！');
@@ -4971,14 +5032,14 @@ function deleteSingleSubmission(subId, sessionId = 'CURRENT') {
   if (!confirm('確定要刪除此位考生的作答紀錄嗎？（刪除後該考生姓名與電子郵件即可重新應試）')) return;
   if (sessionId === 'CURRENT') {
     submissions = submissions.filter(s => s.id !== subId);
-    saveSubmissionsToStorage(true);
+    await deleteSubmissionFromCloud(subId, 'CURRENT');
     refreshExaminerAllViews();
   } else {
     const hist = historySessions.find(h => h.id === sessionId);
     if (hist && Array.isArray(hist.submissions)) {
       hist.submissions = hist.submissions.filter(s => s.id !== subId);
       hist.stats = calculateStatsForList(hist.submissions);
-      saveHistorySessionsToStorage(true);
+      await deleteSubmissionFromCloud(subId, sessionId, hist.stats);
       refreshExaminerAllViews();
       if (currentViewingHistoryId === sessionId) {
         viewHistorySessionDetail(sessionId);
@@ -4987,7 +5048,7 @@ function deleteSingleSubmission(subId, sessionId = 'CURRENT') {
   }
 }
 
-function clearAllSubmissions() {
+async function clearAllSubmissions() {
   if (!canCurrentUserViewCurrentSession()) {
     alert('⛔ 權限限制：您無法清空他人測驗場次的成績紀錄！');
     return;
@@ -4995,7 +5056,7 @@ function clearAllSubmissions() {
   if (submissions.length === 0) return;
   if (!confirm('確定要清空「當前場次」所有考生的成績紀錄嗎？（若需保存紀錄，建議先點選「結束本場測驗並歸檔至歷史紀錄」）')) return;
   submissions = [];
-  saveSubmissionsToStorage(true);
+  await clearSubmissionsFromCloud();
   refreshExaminerAllViews();
 }
 
@@ -5030,102 +5091,6 @@ function extractStudentAnswersForEmail(sub, sessionObj) {
   return list;
 }
 
-function buildStudentAnswerGridHtml(studentAnswers) {
-  if (!Array.isArray(studentAnswers) || studentAnswers.length === 0) return '';
-
-  const perRow = 5;
-  let rowsHtml = '';
-
-  for (let i = 0; i < studentAnswers.length; i += perRow) {
-    const chunk = studentAnswers.slice(i, i + perRow);
-
-    let qNumCells = '';
-    let ansCells = '';
-
-    for (let j = 0; j < perRow; j++) {
-      const item = chunk[j];
-      if (item) {
-        qNumCells += `<td style="background: #005959;color: #ffffff;font-weight:700;text-align:center;padding:8px 6px;border:1px solid #003d3d;width:15%;font-size:15px;">${item.qNum}</td>`;
-        const bg = item.isCorrect ? '#ccfbf1' : '#ffc8c8ff';
-        const fg = item.isCorrect ? '#0f172a' : '#c40b0bff';
-        ansCells += `<td style="background:${bg};color:${fg};font-weight:700;text-align:center;padding:10px 6px;border:1px solid #003d3d;width:15%;font-size:16px;">${escapeHtml(item.selected)}</td>`;
-      } else {
-        qNumCells += `<td style="background:#005959;color:#ffffff;text-align:center;padding:8px 6px;border:1px solid #003d3d;width:15%;"></td>`;
-        ansCells += `<td style="background:#f8fafc;color:#94a3b8;text-align:center;padding:10px 6px;border:1px solid #003d3d;width:15%;"></td>`;
-      }
-    }
-
-    rowsHtml += `
-      <tr>
-        <td style="background:#005959;color:#ffffff;font-weight:700;text-align:center;padding:8px 10px;border:1px solid #003d3d;width:25%;white-space:nowrap;font-size:15px;">題號</td>
-        ${qNumCells}
-      </tr>
-      <tr>
-        <td style="background:#005959;color:#ffffff;font-weight:700;text-align:center;padding:10px;border:1px solid #003d3d;width:25%;white-space:nowrap;font-size:15px;">答案</td>
-        ${ansCells}
-      </tr>
-    `;
-  }
-
-  return `
-    <div style="margin-top:18px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-        <div style="font-size:15px;font-weight:700;color: #005959;">📋 考生作答明細　　</div>
-        <div style="font-size:12.5px;color: #475569;">
-          <span style="display:inline-block;width:12px;height:12px;background: #d1fdf4ff;border:1px solid #005959;vertical-align:middle;margin-right:4px;"></span>正確
-          <span style="display:inline-block;width:12px;height:12px;background: #ffc8c8ff;border:1px solid #dc2626;vertical-align:middle;margin-left:10px;margin-right:4px;"></span>錯誤
-        </div>
-      </div>
-      <table style="width:100%;border-collapse:collapse;border:2px solid #003d3d;font-family:'Noto Sans TC','Microsoft JhengHei',sans-serif;">
-        <tbody>
-          ${rowsHtml}
-        </tbody>
-      </table>
-    </div>
-  `;
-}
-
-function buildScoreEmailHtmlClient(sub, sessionObj, studentAnswers) {
-  const scoreColor = Number(sub.score) >= 60 ? '#007979' : '#dc2626';
-  const passBadge = Number(sub.score) >= 60 ? '及格' : '未達及格標準 (60分)';
-  const examDateStr = sub.examDate || (sessionObj && sessionObj.examDate) || '-';
-  const gridHtml = buildStudentAnswerGridHtml(studentAnswers);
-
-  return `
-    <div style="font-family:'Noto Sans TC','Microsoft JhengHei',sans-serif;max-width:620px;margin:0 auto;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;background:#ffffff;">
-      <div style="background:linear-gradient(135deg,#005959,#007979);color:#ffffff;padding:20px 24px;">
-        <div style="font-size:13px;opacity:0.9;">線上筆試測驗系統 — 成績通知單</div>
-        <h2 style="margin:6px 0 0;font-size:20px;">${escapeHtml(sub.examTitle || (sessionObj && sessionObj.title) || '線上筆試測驗')}</h2>
-      </div>
-      <div style="padding:24px;">
-        <p style="margin:0 0 16px;font-size:15px;color:#334155;">
-          <strong>${escapeHtml(sub.studentName)}</strong>${sub.studentId ? `（編號：<strong>${escapeHtml(sub.studentId)}</strong>）` : ''} 您好，您的筆試測驗成績結果如下：
-        </p>
-
-        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:18px 22px;margin-bottom:16px;">
-          <div style="font-size:14px;color:#64748b;">測驗總分（滿分 100 分）</div>
-          <div style="font-size:34px;font-weight:800;color:${scoreColor};margin:6px 0;">
-            ${sub.score} <span style="font-size:16px;font-weight:600;">分（${passBadge}）</span>
-          </div>
-          <div style="font-size:13.5px;color:#475569;margin-top:10px;line-height:1.8;">
-            • 考試日期：<strong>${escapeHtml(examDateStr)}</strong><br>
-            • 答對題數：<strong>${sub.correctCount} / ${sub.totalQuestions} 題</strong><br>
-            • 作答耗時：<strong>${escapeHtml(sub.timeSpentFormatted || '-')}</strong><br>
-            • 交卷狀態：<strong>${escapeHtml(sub.status || '正常交卷')}</strong><br>
-            • 交卷時間：<strong>${escapeHtml(sub.submittedAt || '-')}</strong>
-          </div>
-        </div>
-
-        ${gridHtml}
-
-        <p style="margin-top:20px;font-size:12px;color:#94a3b8;text-align:center;">
-          本信件由「線上筆試測驗系統」自動發送，僅提供個人作答選項與對錯結果，不附載試題與標準答案。
-        </p>
-      </div>
-    </div>
-  `;
-}
-
 function buildPlainTextScoreEmail(sub, sessionObj) {
   const passText = Number(sub.score) >= 60 ? '及格' : '未達及格標準(60分)';
   const examDateStr = sub.examDate || sessionObj.examDate || '-';
@@ -5156,26 +5121,6 @@ function buildPlainTextScoreEmail(sub, sessionObj) {
     `線上筆試測驗系統 敬上`
   ];
   return lines.join('\n');
-}
-
-async function sendSingleScoreEmail(sessionId, subId) {
-  const sessionObj = getSessionDataById(sessionId);
-  if (!sessionObj) return;
-  const sub = sessionObj.submissions.find(s => s.id === subId);
-  if (!sub) return;
-
-  if (!sub.studentEmail || !sub.studentEmail.includes('@')) {
-    const manualEmail = prompt(`考生「${sub.studentName}」尚未填寫有效的 Email，請輸入要寄送的電子郵件信箱：`, '');
-    if (!manualEmail || !manualEmail.includes('@')) return;
-    sub.studentEmail = manualEmail.trim();
-    if (sessionId === 'CURRENT') {
-      saveSubmissionsToStorage(true);
-    } else {
-      saveHistorySessionsToStorage(true);
-    }
-  }
-
-  await dispatchScoreEmails(sessionId, [sub], sessionObj);
 }
 
 async function sendAllScoresEmail(sessionId, silentIfNone = false) {
@@ -5249,57 +5194,24 @@ async function dispatchScoreEmails(sessionId, recipients, sessionObj) {
       }
       return;
     } else {
-      showToast('⚠️ 雲端寄信未回應，將切換為本機郵件發送模式');
+      if (res && res.status === 'unauthorized') {
+        logoutExaminer('session_expired');
+        return;
+      }
+      alert((res && res.message) ? `❌ 雲端寄送成績單失敗：${res.message}` : '❌ 雲端寄送成績單失敗或連線逾時，請稍後再試（為保護考生個資，已禁止自動退回群發 mailto）。');
+      return;
     }
   }
 
-  // 模式 2：本機未綁定雲端時，使用 mailto: 喚起系統郵件客戶端寄發完整成績單
+  // 模式 2：純本機未綁定雲端時，僅允許單人 mailto:，嚴禁將全班分數寫入同一封信正文
   if (recipients.length === 1) {
     const sub = recipients[0];
     const subject = `【測驗成績通知】${sub.examTitle || sessionObj.title || '線上筆試測驗'} - ${sub.studentName}${sub.studentId ? ` (${sub.studentId})` : ''}`;
     const body = buildPlainTextScoreEmail(sub, sessionObj);
-    sub.emailSentAt = nowStr;
-
-    if (sessionId === 'CURRENT') {
-      saveSubmissionsToStorage(false);
-    } else {
-      saveHistorySessionsToStorage(false);
-    }
-    refreshExaminerAllViews();
-    if (currentViewingHistoryId) {
-      viewHistorySessionDetail(currentViewingHistoryId);
-    }
-
     window.location.href = `mailto:${encodeURIComponent(sub.studentEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-    showToast(`✉️ 已開啟「${sub.studentName}」的成績通知信件視窗！`);
+    showToast(`✉️ 已開啟「${sub.studentName}」的成績通知信件草稿視窗！`);
   } else {
-    const bccList = recipients.map(r => r.studentEmail).join(',');
-    const subject = `【測驗成績公佈】${sessionObj.title || '線上筆試測驗'} (${sessionObj.examDate || '-'}) 個人成績總表`;
-    const summaryLines = [
-      `各位考生您好，【${sessionObj.title || '線上筆試測驗'}】測驗已結束，成績摘要如下：`,
-      `----------------------------------------`
-    ];
-    recipients.forEach(r => {
-      summaryLines.push(`• ${r.studentName}${r.studentId ? ` (${r.studentId})` : ''}：${r.score} 分 (答對 ${r.correctCount}/${r.totalQuestions} 題)`);
-      r.emailSentAt = nowStr;
-    });
-    summaryLines.push(
-      `----------------------------------------`,
-      `💡 考官提示：若於「☁️ 雲端連線與寄信設定」綁定 Google Apps Script，系統即可自動為每位考生獨立寄發專屬 HTML 個人成績單！`
-    );
-
-    if (sessionId === 'CURRENT') {
-      saveSubmissionsToStorage(false);
-    } else {
-      saveHistorySessionsToStorage(false);
-    }
-    refreshExaminerAllViews();
-    if (currentViewingHistoryId) {
-      viewHistorySessionDetail(currentViewingHistoryId);
-    }
-
-    window.location.href = `mailto:?bcc=${encodeURIComponent(bccList)}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(summaryLines.join('\n'))}`;
-    showToast(`✉️ 已標記寄送狀態並開啟批次成績通知郵件（若綁定雲端即可全自動背景獨立發信）`);
+    alert('⚠️ 為保護考生個人成績隱私，批次個別寄送成績單須先於「系統設定」綁定 Google Apps Script 雲端後端，無法以單一 mailto 群發！');
   }
 }
 
@@ -5332,7 +5244,8 @@ async function confirmArchiveCurrentSession(event) {
 
   // 歸檔時一併關閉當前測驗開放狀態
   examData.isExamOpen = false;
-  saveExamDataToStorage(true);
+  const closedOk = await saveExamDataToStorage(true);
+  if (!closedOk) return;
 
   // 若勾選歸檔同時自動寄送成績信給尚未收到信的考生
   if (autoSendEmail) {
@@ -5347,13 +5260,14 @@ async function confirmArchiveCurrentSession(event) {
     }
   }
 
-  const newHist = createAndSaveHistorySession(customTitle, clearCurrent, null);
+  const newHist = await createAndSaveHistorySession(customTitle, clearCurrent, null);
+  if (!newHist) return;
   switchExaminerTab('tabHistory');
   viewHistorySessionDetail(newHist.id);
   showToast(`🗂️ 已結束測驗並將「${customTitle}」儲存至歷次測驗紀錄！`);
 }
 
-function createAndSaveHistorySession(sessionTitle, clearCurrent = true, newExamData = null) {
+async function createAndSaveHistorySession(sessionTitle, clearCurrent = true, newExamData = null) {
   const stats = calculateStatsForList(submissions);
   const myId = getCurrentExaminerUserId() || 'SYSTEM_ADMIN';
   const myName = (currentExaminerProfile && currentExaminerProfile.displayName) || '考官';
@@ -5371,6 +5285,22 @@ function createAndSaveHistorySession(sessionTitle, clearCurrent = true, newExamD
     stats: stats
   };
 
+  if (getActiveGasUrl()) {
+    const res = await postToCloud({
+      action: 'archiveSession',
+      historyRecord: archivedRecord,
+      clearCurrent: clearCurrent,
+      newExamData: newExamData || examData
+    });
+    const ok = handleCloudMutationResult(res, '❌ 歸檔測驗紀錄至雲端失敗，已保留當前成績未清空，請稍後重試！');
+    if (!ok) {
+      refreshExaminerAllViews();
+      return null;
+    }
+    refreshExaminerAllViews();
+    return archivedRecord;
+  }
+
   historySessions.unshift(archivedRecord);
   localStorage.setItem(STORAGE_KEYS.HISTORY_SESSIONS, JSON.stringify(historySessions));
 
@@ -5382,15 +5312,6 @@ function createAndSaveHistorySession(sessionTitle, clearCurrent = true, newExamD
   if (newExamData) {
     examData = newExamData;
     localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
-  }
-
-  if (getActiveGasUrl()) {
-    postToCloud({
-      action: 'archiveSession',
-      historyRecord: archivedRecord,
-      clearCurrent: clearCurrent,
-      newExamData: newExamData || examData
-    });
   }
 
   refreshExaminerAllViews();
@@ -5584,7 +5505,7 @@ function closeHistorySessionDetail(skipRender = false) {
   }
 }
 
-function deleteHistorySession(histId) {
+async function deleteHistorySession(histId) {
   const targetHist = historySessions.find(h => h.id === histId);
   if (!targetHist) return;
   // 限制 2：一般考官不可刪除他人的歷史測驗紀錄
@@ -5598,7 +5519,7 @@ function deleteHistorySession(histId) {
   if (currentViewingHistoryId === histId) {
     closeHistorySessionDetail();
   }
-  saveHistorySessionsToStorage(true);
+  await deleteHistoryFromCloud(histId);
   refreshExaminerAllViews();
 }
 
@@ -5796,12 +5717,23 @@ function calculateQuestionErrorStatsForList(questionsList, targetSubmissions) {
       ? `(${q.answer}) ${matchedOpt.text}`
       : q.answer;
 
-    // 統計各選項被選次數（供獨立檢討視窗完整呈現各選項誘答分佈）
+    // 統計各選項被選次數（複選題拆解為單一選項字母逐一累計，確保檢討視窗正確顯示各選項被選人數）
     const optionSelectionCounts = {};
     targetSubmissions.forEach(sub => {
       const detail = sub.answerDetails ? sub.answerDetails[q.id] : null;
-      const picked = detail && detail.selected ? String(detail.selected).toUpperCase() : '未作答';
-      optionSelectionCounts[picked] = (optionSelectionCounts[picked] || 0) + 1;
+      const rawPicked = detail && detail.selected ? String(detail.selected).trim() : '';
+      if (!rawPicked || rawPicked === '未作答') {
+        optionSelectionCounts['未作答'] = (optionSelectionCounts['未作答'] || 0) + 1;
+      } else {
+        const letters = normalizeAnswerString(rawPicked).split('');
+        if (letters.length === 0) {
+          optionSelectionCounts['未作答'] = (optionSelectionCounts['未作答'] || 0) + 1;
+        } else {
+          letters.forEach(ch => {
+            optionSelectionCounts[ch] = (optionSelectionCounts[ch] || 0) + 1;
+          });
+        }
+      }
     });
 
     return {
@@ -5950,10 +5882,11 @@ function openErrorRankingWindow(sessionId = 'CURRENT') {
     const badgeBg = item.errorRate >= 50 ? '#fee2e2' : item.errorRate >= 25 ? '#fef3c7' : '#dcfce7';
     const badgeFg = item.errorRate >= 50 ? '#991b1b' : item.errorRate >= 25 ? '#92400e' : '#166534';
 
+    const correctLetters = normalizeAnswerString(item.answer);
     const optionsHtml = (item.options || [])
       .map(opt => {
         const keyUpper = String(opt.key).toUpperCase();
-        const isCorrectOpt = keyUpper === String(item.answer).toUpperCase();
+        const isCorrectOpt = correctLetters.includes(keyUpper);
         const count = (item.optionSelectionCounts && item.optionSelectionCounts[keyUpper]) || 0;
         const pct = item.totalAttempts > 0 ? Math.round((count / item.totalAttempts) * 100) : 0;
 
