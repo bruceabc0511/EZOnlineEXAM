@@ -100,6 +100,7 @@ let lastPendingSubmissionPayload = null;
 let editingQuestionId = null;
 let currentExamTokenStatus = 'unknown'; // 'valid' | 'expired' | 'invalid' | 'not_generated'
 let examTokenCountdownTimer = null;
+let isClearingExpiredToken = false;
 
 // 考官 PIN 碼登入防護狀態
 let pinFailedAttempts = 0;
@@ -160,10 +161,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const parsed = JSON.parse(e.newValue);
         const isNowOpen = Boolean(parsed.isExamOpen);
         examData.isExamOpen = isNowOpen;
-        if (parsed.activeExamToken) {
-          examData.activeExamToken = parsed.activeExamToken;
-          updateExamLinkTabUI();
-        }
+        examData.activeExamToken = parsed.activeExamToken || null;
+        updateExamLinkTabUI();
         if (!isNowOpen) {
           if (activeSession && activeSession.isActive) {
             finalizeExamSubmission('測驗結束強制交卷');
@@ -237,9 +236,6 @@ function updateCloudStatusUI() {
   const urlInput = document.getElementById('gasWebAppUrlInput');
   const btnSaveGasUrl = document.getElementById('btnSaveGasUrl');
   const lockBadge = document.getElementById('gasLockStatusBadge');
-  const shareInput = document.getElementById('studentShareUrlInput');
-  const qrImg = document.getElementById('studentQrImage');
-  const qrHint = document.getElementById('qrCodeHint');
 
   if (urlInput && document.activeElement !== urlInput) {
     urlInput.value = gasUrl;
@@ -267,26 +263,9 @@ function updateCloudStatusUI() {
   if (gasUrl) {
     if (dot) dot.classList.remove('offline');
     if (text) text.textContent = '已連線';
-    const shareUrl = buildStudentShareUrl();
-    if (shareInput) shareInput.value = shareUrl;
-    if (qrImg && qrHint && shareUrl !== lastRenderedShareQrUrl) {
-      const qrDataUrl = generateLocalQrDataUrl(shareUrl);
-      if (qrDataUrl) {
-        qrImg.src = qrDataUrl;
-        qrImg.classList.remove('hidden');
-        lastRenderedShareQrUrl = shareUrl;
-      }
-      qrHint.innerHTML = '<span style="color:var(--primary); font-weight:600; cursor:pointer;" onclick="openStandaloneQrPage()">🔍 點選 QR Code 可開啟獨立頁面單獨顯示</span>';
-    }
   } else {
     if (dot) dot.classList.add('offline');
     if (text) text.textContent = '尚未連線';
-    if (shareInput) shareInput.value = window.location.origin + window.location.pathname;
-    lastRenderedShareQrUrl = '';
-    if (qrImg && qrHint) {
-      qrImg.classList.add('hidden');
-      qrHint.textContent = '請先於上方填入 Google Apps Script 網址並儲存，即可產生跨裝置多人連線 QR Code';
-    }
   }
   updateExamLinkTabUI();
 }
@@ -685,121 +664,41 @@ function canCurrentUserManageActiveSession() {
   return activeOwner === myId;
 }
 
-function canCurrentUserManageActiveToken() {
-  if (!isExaminerAuthenticated) return false;
-  if (isCurrentUserAdmin()) return true;
-  const myId = getCurrentExaminerUserId();
-  if (!myId) return false;
-  const tok = examData && examData.activeExamToken;
-  if (!tok || !tok.token || !isExamTokenActive(tok)) return true;
-  const creator = tok.createdByUserId || (examData && examData.ownerId) || '';
-  if (!creator) return false;
-  return creator === myId;
-}
-
 function isExamTokenActive(tokenObj) {
   if (!tokenObj || !tokenObj.token) return false;
   return Date.now() < Number(tokenObj.expiresAt || 0);
 }
 
-async function handleGenerateExamToken() {
-  if (examData.isExamOpen) {
-    alert('⛔ 測驗正在進行中！\n\n' + '若要重新生成連結，請先【結束當前的測驗】。');
-    return;
-  }
-
-  // 限制 3：一般考官不可覆蓋他人產生的有效測驗連結
-  if (examData.activeExamToken && isExamTokenActive(examData.activeExamToken)) {
-    if (!canCurrentUserManageActiveToken()) {
-      const creatorName = examData.activeExamToken.createdByName || examData.ownerName || '其他考官';
-      alert(`⛔ 權限限制：目前的測驗連結是由考官【${creatorName}】所產生，且尚在有效期限內，您無法覆蓋或停用他人的測驗連結！`);
-      return;
-    }
-    const confirmRegen = confirm(
-      '⚠️ 目前已有使用中的隨機測驗連結！\n\n' +
-      '若重新生成，先前發送給考生的舊連結將【立即失效作廢】。\n\n' +
-      '確定要重新生成新的測驗連結嗎？'
-    );
-    if (!confirmRegen) return;
-  }
-
-  const now = Date.now();
-  const token = generateRandomExamToken();
-  // 將測驗連結有效時間為「該試卷作答時間 + 15 分鐘」，避免測驗端被長期佔用
-  const examDurationMins = Math.max(1, Number(examData.durationMinutes) || 60);
-  const durationMinutes = examDurationMins + 15;
-  const durationMs = durationMinutes * 60 * 1000;
-
-  const prevTokenSnapshot = examData.activeExamToken ? JSON.parse(JSON.stringify(examData.activeExamToken)) : null;
-  examData.activeExamToken = {
-    token: token,
-    createdAt: now,
-    expiresAt: now + durationMs,
-    durationMinutes: durationMinutes,
-    createdByUserId: getCurrentExaminerUserId() || 'SYSTEM_ADMIN',
-    createdByName: (currentExaminerProfile && currentExaminerProfile.displayName) || '考官'
-  };
-
-  const ok = await saveExamDataToStorage(true);
-  if (!ok) {
-    examData.activeExamToken = prevTokenSnapshot;
-    localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
-    updateExamLinkTabUI();
-    return;
-  }
-  updateExamLinkTabUI();
-  showToast(`🎲 已成功生成隨機測驗連結（有效時間 ${durationMinutes} 分鐘）！`);
+function isExamTokenExpired(tokenObj) {
+  if (!tokenObj || !tokenObj.token) return false;
+  return Date.now() >= Number(tokenObj.expiresAt || 0);
 }
 
-async function handleRevokeExamToken() {
-  if (!examData.activeExamToken || !examData.activeExamToken.token) {
-    alert('⚠️ 目前並無有效的測驗連結可停用！');
-    return;
-  }
+// 達到連結失效時間時自動清除已生成的測驗連結（不強制結束作答）
+async function clearExpiredExamTokenIfNeeded() {
+  if (!examData || !examData.activeExamToken || !examData.activeExamToken.token) return false;
+  if (!isExamTokenExpired(examData.activeExamToken)) return false;
 
-  // 限制 3 & 4：一般考官不可停用他人產生的測驗連結，亦不可結束他人正在進行中的測驗
-  if (!canCurrentUserManageActiveToken() || (examData.isExamOpen && !canCurrentUserManageActiveSession())) {
-    const ownerLabel = (examData.activeExamToken && examData.activeExamToken.createdByName) || examData.startedByName || examData.ownerName || '其他考官';
-    alert(`⛔ 權限限制：此測驗連結或進行中測驗是由考官【${ownerLabel}】建立，您無法停用他人的測驗連結或結束他人的測驗！`);
-    return;
-  }
-
-  const isExamRunning = Boolean(examData.isExamOpen);
-  const confirmMessage = isExamRunning
-    ? '⚠️ 測驗正在進行中！\n\n' + '停用連結會【立即終止測驗】並強制收卷。\n\n' + '確定要停用測驗連結並結束作答嗎？'
-    : '⚠️ 確定要立即停用當前的測驗連結嗎？\n\n' +
-    '停用後，當前的測驗連結將【立即失效】！\n' +
-    '考生將無法再透過該網址進入作答。\n\n' +
-    '確定要執行停用嗎？';
-
-  const confirmRevoke = confirm(confirmMessage);
-  if (!confirmRevoke) return;
-
-  const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
+  const expiredTokenSnapshot = JSON.parse(JSON.stringify(examData.activeExamToken));
   examData.activeExamToken = null;
-  if (isExamRunning) {
-    examData.isExamOpen = false;
-    examData.openedAt = null;
-    stopExaminerLiveTimer();
-  }
-
-  const ok = await saveExamDataToStorage(true);
-  if (!ok) {
-    examData = prevExamSnapshot;
+  if (isExaminerAuthenticated) {
     localStorage.setItem(STORAGE_KEYS.EXAM_DATA, JSON.stringify(examData));
-    refreshExaminerAllViews();
-    return;
   }
-  if (isExamRunning) {
-    refreshExaminerAllViews();
-    if (activeSession && activeSession.isActive) {
-      finalizeExamSubmission('測驗結束強制交卷');
+  updateExamLinkTabUI();
+
+  if (isExaminerAuthenticated && getActiveGasUrl() && !isClearingExpiredToken) {
+    const canClearCloud = isCurrentUserAdmin() || canCurrentUserManageActiveSession() ||
+      (expiredTokenSnapshot.createdByUserId && expiredTokenSnapshot.createdByUserId === getCurrentExaminerUserId());
+    if (canClearCloud) {
+      isClearingExpiredToken = true;
+      try {
+        await saveExamDataToStorage(true);
+      } finally {
+        isClearingExpiredToken = false;
+      }
     }
-    showToast('🛑 已停用測驗連結並結束當前測驗！');
-  } else {
-    updateExamLinkTabUI();
-    showToast('🛑 已停用所有測驗連結！');
   }
+  return true;
 }
 
 function updateExamLinkTabUI() {
@@ -811,8 +710,6 @@ function updateExamLinkTabUI() {
   const tokenCreatedAtEl = document.getElementById('tokenCreatedAt');
   const tokenExpiresAtEl = document.getElementById('tokenExpiresAt');
   const tokenRuleDescEl = document.getElementById('tokenDurationRuleDesc');
-  const btnGenToken = document.getElementById('btnGenerateExamToken');
-  const btnRevokeToken = document.getElementById('btnRevokeExamToken');
   const shareInput = document.getElementById('studentShareUrlInput');
   const qrImg = document.getElementById('studentQrImage');
   const qrHint = document.getElementById('qrCodeHint');
@@ -820,13 +717,18 @@ function updateExamLinkTabUI() {
   const examDurMins = Math.max(1, Number(examData.durationMinutes) || 60);
   const totalValidMins = examDurMins + 15;
   if (tokenRuleDescEl) {
-    tokenRuleDescEl.innerHTML = `本次測驗可生成一組獨立作答網址，<strong>有效時間為 ${totalValidMins} 分鐘 (自生成起算)</strong>。如再次生成，先前連結將<strong>立即失效作廢</strong>！`;
+    tokenRuleDescEl.innerHTML = `⏱️ 點擊上方「<strong>開放作答</strong>」按鈕後將自動生成一組獨立作答網址，<strong>有效時間為 ${totalValidMins} 分鐘 (自生成起算)</strong>；點選「<strong>結束作答</strong>」或達到失效時間後連結將自動清除！`;
   }
 
   const now = Date.now();
-  const hasToken = tokenObj && tokenObj.token;
-  const isExpired = hasToken && (now > Number(tokenObj.expiresAt || 0));
-  const canManageToken = canCurrentUserManageActiveToken();
+  const hasToken = Boolean(tokenObj && tokenObj.token);
+  const isExpired = hasToken && (now >= Number(tokenObj.expiresAt || 0));
+
+  // 若已達到失效時間，自動清除已生成的測驗連結（但不強制結束作答）
+  if (isExpired) {
+    clearExpiredExamTokenIfNeeded();
+    return;
+  }
 
   if (tokenCreatorNameEl) {
     tokenCreatorNameEl.textContent = (tokenObj && tokenObj.createdByName) ? tokenObj.createdByName : (examData.ownerName || '考官');
@@ -835,65 +737,35 @@ function updateExamLinkTabUI() {
   if (!hasToken) {
     if (statusBadge) {
       statusBadge.className = 'badge badge-secondary';
-      statusBadge.textContent = '⚪ 尚未生成';
+      statusBadge.textContent = examData.isExamOpen ? '⚪ 連結已逾期清除（測驗進行中）' : '⚪ 尚未生成';
     }
     if (tokenMetaBox) tokenMetaBox.classList.add('hidden');
-    if (btnGenToken) {
-      btnGenToken.innerHTML = `產生連結`;
-      btnGenToken.className = 'btn btn-token-primary';
-      btnGenToken.disabled = false;
-    }
-    if (btnRevokeToken) {
-      btnRevokeToken.className = 'btn btn-token-revoke hidden';
-      btnRevokeToken.classList.add('hidden');
-    }
     if (shareInput) shareInput.value = '';
     lastRenderedShareQrUrl = '';
-    if (qrImg) qrImg.classList.add('hidden');
-    if (qrHint) qrHint.textContent = '請先點擊上方按鈕生成隨機測驗連結，系統將自動產生專屬作答網址與 QR Code';
+    if (qrImg) {
+      qrImg.classList.add('hidden');
+      qrImg.removeAttribute('src');
+    }
+    if (qrHint) {
+      qrHint.textContent = examData.isExamOpen
+        ? '測驗連結已達失效時間並自動清除（測驗仍持續進行中，尚未強制結束作答）'
+        : '請先點擊上方「開放作答」按鈕，系統將自動產生專屬作答網址與 QR Code';
+    }
     return;
   }
 
-  if (isExpired) {
-    if (statusBadge) {
-      statusBadge.className = 'badge badge-danger';
-      statusBadge.textContent = '🔴 測驗連結已逾期失效';
-    }
-    if (tokenMetaBox) tokenMetaBox.classList.remove('hidden');
-    if (tokenTimeRemainingEl) tokenTimeRemainingEl.innerHTML = '<span style="color:var(--danger); font-weight:700;">已逾期（已失效）</span>';
-    if (btnGenToken) {
-      btnGenToken.innerHTML = `重新生成測驗連結`;
-      btnGenToken.className = 'btn btn-token-primary';
-      btnGenToken.disabled = false;
-    }
-    if (btnRevokeToken) {
-      btnRevokeToken.className = 'btn btn-token-revoke hidden';
-      btnRevokeToken.classList.add('hidden');
-    }
-  } else {
-    const remSec = Math.max(0, Math.floor((tokenObj.expiresAt - now) / 1000));
-    const h = Math.floor(remSec / 3600);
-    const m = Math.floor((remSec % 3600) / 60);
-    const s = remSec % 60;
-    const formatted = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  const remSec = Math.max(0, Math.floor((tokenObj.expiresAt - now) / 1000));
+  const h = Math.floor(remSec / 3600);
+  const m = Math.floor((remSec % 3600) / 60);
+  const s = remSec % 60;
+  const formatted = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 
-    if (statusBadge) {
-      statusBadge.className = 'badge badge-teal';
-      statusBadge.textContent = `🟢 連結已生成 (剩餘 ${h > 0 ? h + ' 小時 ' : ''}${m} 分鐘有效)`;
-    }
-    if (tokenMetaBox) tokenMetaBox.classList.remove('hidden');
-    if (tokenTimeRemainingEl) tokenTimeRemainingEl.textContent = formatted;
-    if (btnGenToken) {
-      btnGenToken.innerHTML = canManageToken ? `重新生成測驗連結` : `🔒 他人連結使用中`;
-      btnGenToken.className = 'btn btn-token-primary';
-      btnGenToken.disabled = !canManageToken;
-    }
-    if (btnRevokeToken) {
-      btnRevokeToken.className = 'btn btn-token-revoke';
-      btnRevokeToken.classList.toggle('hidden', !canManageToken);
-      btnRevokeToken.disabled = !canManageToken;
-    }
+  if (statusBadge) {
+    statusBadge.className = 'badge badge-teal';
+    statusBadge.textContent = `🟢 連結已生成 (剩餘 ${h > 0 ? h + ' 小時 ' : ''}${m} 分鐘有效)`;
   }
+  if (tokenMetaBox) tokenMetaBox.classList.remove('hidden');
+  if (tokenTimeRemainingEl) tokenTimeRemainingEl.textContent = formatted;
 
   if (tokenCreatedAtEl && tokenObj.createdAt) {
     tokenCreatedAtEl.textContent = formatDateTime(new Date(tokenObj.createdAt));
@@ -918,6 +790,10 @@ function updateExamLinkTabUI() {
 function startExamTokenCountdown() {
   if (examTokenCountdownTimer) clearInterval(examTokenCountdownTimer);
   examTokenCountdownTimer = setInterval(() => {
+    if (isExaminerAuthenticated && examData && examData.activeExamToken && isExamTokenExpired(examData.activeExamToken)) {
+      clearExpiredExamTokenIfNeeded();
+      return;
+    }
     const tabEl = document.getElementById('tabExamLink');
     if (tabEl && !tabEl.classList.contains('hidden')) {
       updateExamLinkTabUI();
@@ -996,7 +872,7 @@ async function validateCurrentExamToken(urlToken) {
     showTokenInvalidView('⚠️ 此測驗連結已失效！考官已重新生成新連結，先前連結已立即作廢。<br>請向考官索取最新測驗連結！');
     return false;
   }
-  if (Date.now() > Number(localToken.expiresAt || 0)) {
+  if (Date.now() >= Number(localToken.expiresAt || 0)) {
     showTokenInvalidView('⚠️ 此測驗連結已逾期失效（已超過本場次「試卷作答時間 + 15 分鐘」有效期限）！');
     return false;
   }
@@ -1009,8 +885,9 @@ async function validateCurrentExamToken(urlToken) {
 function copyStudentShareUrl() {
   const shareInput = document.getElementById('studentShareUrlInput');
   if (!shareInput) return;
-  if (!examData.activeExamToken || !examData.activeExamToken.token) {
-    alert('⚠️ 尚未生成測驗連結！請先點擊上方【生成隨機測驗連結】按鈕產生連結。');
+  if (!examData.activeExamToken || !examData.activeExamToken.token || isExamTokenExpired(examData.activeExamToken)) {
+    clearExpiredExamTokenIfNeeded();
+    alert('⚠️ 尚未生成有效測驗連結！請先點擊上方【開放作答】按鈕開放測驗並生成連結。');
     return;
   }
   const url = buildStudentShareUrl();
@@ -1025,8 +902,9 @@ function copyStudentShareUrl() {
 }
 
 function openStandaloneQrPage() {
-  if (!examData.activeExamToken || !examData.activeExamToken.token) {
-    alert('⚠️ 尚未生成測驗連結！請先點擊上方按鈕生成。');
+  if (!examData.activeExamToken || !examData.activeExamToken.token || isExamTokenExpired(examData.activeExamToken)) {
+    clearExpiredExamTokenIfNeeded();
+    alert('⚠️ 尚未生成有效測驗連結！請先點擊上方【開放作答】按鈕開放測驗並生成連結。');
     return;
   }
   const shareUrl = buildStudentShareUrl();
@@ -1539,14 +1417,29 @@ async function setExamOpenStatus(isOpen) {
       return;
     }
 
+    const shouldSwitchExam = Boolean(currentExam && examData.id !== currentExam.id);
+    if (shouldSwitchExam) {
+      const confirmSwitch = confirm(`確定要將目前選中的試卷【${currentExam.title}】（共 ${currentExam.questions.length} 題）設為本次測驗試卷並開放作答嗎？`);
+      if (!confirmSwitch) return;
+    }
+
     const openNow = Date.now();
     const myId = getCurrentExaminerUserId() || 'SYSTEM_ADMIN';
     const myName = (currentExaminerProfile && currentExaminerProfile.displayName) || '考官';
     const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
-    // 若當前選中的試卷與目前活動的 examData 不同，確認套用選中的試卷並保留既有測驗連結 Token
-    if (currentExam && examData.id !== currentExam.id) {
-      const confirmSwitch = confirm(`確定要將目前選中的試卷【${currentExam.title}】（共 ${currentExam.questions.length} 題）設為本次測驗試卷並開放作答嗎？`);
-      if (!confirmSwitch) return;
+    const examDurationMins = Math.max(1, Number(targetExam.durationMinutes) || 60);
+    const linkValidMinutes = examDurationMins + 15;
+    const newActiveExamToken = {
+      token: generateRandomExamToken(),
+      createdAt: openNow,
+      expiresAt: openNow + linkValidMinutes * 60 * 1000,
+      durationMinutes: linkValidMinutes,
+      createdByUserId: myId,
+      createdByName: myName
+    };
+
+    // 開放作答時同步生成新的測驗連結 Token
+    if (shouldSwitchExam) {
       examData = {
         id: currentExam.id,
         title: currentExam.title,
@@ -1558,7 +1451,7 @@ async function setExamOpenStatus(isOpen) {
         ownerName: currentExam.ownerName || myName,
         startedByUserId: myId,
         startedByName: myName,
-        activeExamToken: prevExamSnapshot.activeExamToken || null,
+        activeExamToken: newActiveExamToken,
         questions: JSON.parse(JSON.stringify(currentExam.questions || []))
       };
     } else {
@@ -1566,6 +1459,7 @@ async function setExamOpenStatus(isOpen) {
       examData.openedAt = openNow;
       examData.startedByUserId = myId;
       examData.startedByName = myName;
+      examData.activeExamToken = newActiveExamToken;
       if (!examData.ownerId) examData.ownerId = myId;
       if (!examData.ownerName) examData.ownerName = myName;
     }
@@ -1578,7 +1472,7 @@ async function setExamOpenStatus(isOpen) {
       return;
     }
     refreshExaminerAllViews();
-    showToast(`🟢 已開始測驗！試卷【${examData.title || '未命名測驗'}】現已開放作答。`);
+    showToast(`🟢 已開放作答並生成測驗連結！試卷【${examData.title || '未命名測驗'}】連結有效時間 ${linkValidMinutes} 分鐘。`);
   } else {
     // 限制 4：一般考官不可結束他人正在進行中的測驗
     if (!canCurrentUserManageActiveSession()) {
@@ -1588,12 +1482,13 @@ async function setExamOpenStatus(isOpen) {
     }
 
     // 防誤觸確認視窗：結束作答並收卷確認
-    const isConfirmed = confirm('🔔 是否確定要結束作答並收卷？\n\n（結束後試卷將關閉，所有尚未交卷的考生將一律強制交卷）');
+    const isConfirmed = confirm('🔔 是否確定要結束作答並收卷？\n\n（結束後試卷將關閉並立即清除測驗連結，所有尚未交卷的考生將一律強制交卷）');
     if (!isConfirmed) return;
 
     const prevExamSnapshot = JSON.parse(JSON.stringify(examData));
     examData.isExamOpen = false;
     examData.openedAt = null;
+    examData.activeExamToken = null;
     stopExaminerLiveTimer();
     const ok = await saveExamDataToStorage(true);
     if (!ok) {
@@ -1607,7 +1502,7 @@ async function setExamOpenStatus(isOpen) {
     if (activeSession && activeSession.isActive) {
       finalizeExamSubmission('測驗結束強制交卷');
     }
-    showToast('🔴 已結束測驗並關閉試卷！');
+    showToast('🔴 已結束測驗、關閉試卷並立即清除測驗連結！');
   }
 }
 
@@ -2111,7 +2006,8 @@ function startActiveExamStatusChecker() {
       const res = await fetch(`${gasUrl}?action=checkState${tokenParam}&_t=${Date.now()}`);
       const json = await res.json();
       if (json && json.status === 'success') {
-        const isClosedOrInvalid = (json.isExamOpen === false || json.tokenStatus === 'invalid' || json.tokenStatus === 'expired' || json.tokenStatus === 'not_generated');
+        // 僅在考官結束作答（isExamOpen === false）或已切換為不同新連結（invalid）時強制交卷；連結逾期清除時不強制結束作答
+        const isClosedOrInvalid = (json.isExamOpen === false || json.tokenStatus === 'invalid');
         if (isClosedOrInvalid) {
           consecutiveClosedPolls += 1;
           if (consecutiveClosedPolls >= 2) {
@@ -3824,7 +3720,7 @@ async function handleDeleteExamPaper() {
       examData = {
         ...nextExam,
         isExamOpen: false,
-        activeExamToken: examData.activeExamToken || null
+        activeExamToken: null
       };
     } else {
       examData = JSON.parse(JSON.stringify(DEFAULT_EXAM_DATA));
@@ -3883,7 +3779,7 @@ async function handleApplyAsActiveExam() {
     ownerId: currentExam.ownerId || myId,
     ownerName: currentExam.ownerName || myName,
     isExamOpen: false,
-    activeExamToken: prevExamSnapshot.activeExamToken || null,
+    activeExamToken: null,
     questions: JSON.parse(JSON.stringify(currentExam.questions || []))
   };
 
