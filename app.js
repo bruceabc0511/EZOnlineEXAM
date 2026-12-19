@@ -2084,22 +2084,22 @@ function handleAntiCheatViolation(reason) {
   document.getElementById('liveWarnCount').textContent = activeSession.warningCount;
   document.getElementById('liveWarningBadge').classList.add('warned');
 
-  if (activeSession.warningCount < 3) {
-    // 第 1、2 次離開：跳出嚴重警告 Modal
+  if (activeSession.warningCount < 4) {
+    // 第 1、2、3 次離開：跳出嚴重警告 Modal
     const titleEl = document.getElementById('antiCheatModalTitle');
     const ruleEl = document.getElementById('antiCheatModalRuleText');
     if (titleEl) {
-      titleEl.textContent = `防作弊系統警告 (第 ${activeSession.warningCount} / 3 次)`;
+      titleEl.textContent = `防作弊系統警告 (第 ${activeSession.warningCount} / 4 次)`;
     }
     if (ruleEl) {
-      ruleEl.innerHTML = `請注意：這是您的<strong>第 ${activeSession.warningCount} 次警告</strong>。<br>若離開作答畫面累計達 <strong>3 次</strong>，系統將<strong>立即強制終止您的測驗並自動交卷</strong>！`;
+      ruleEl.innerHTML = `請注意：這是您的<strong>第 ${activeSession.warningCount} 次警告</strong>。<br>若離開作答畫面累計達 <strong>4 次</strong>，系統將<strong>立即強制終止您的測驗並自動交卷</strong>！`;
     }
     document.getElementById('antiCheatModal').classList.remove('hidden');
-  } else if (activeSession.warningCount >= 3) {
-    // 第 3 次離開：立即關閉所有 Modal 並強制終止測驗
+  } else if (activeSession.warningCount >= 4) {
+    // 第 4 次離開：立即關閉所有 Modal 並強制終止測驗
     document.getElementById('antiCheatModal').classList.add('hidden');
     document.getElementById('submitConfirmModal').classList.add('hidden');
-    finalizeExamSubmission('防作弊強制終止 (離開畫面達3次)');
+    finalizeExamSubmission('防作弊強制終止 (離開畫面達4次)');
   }
 }
 
@@ -2225,7 +2225,7 @@ async function finalizeExamSubmission(statusReason) {
   if (statusReason.includes('強制終止')) {
     iconWrap.classList.add('forced');
     titleEl.textContent = '測驗已遭系統強制終止並自動交卷';
-    subEl.textContent = '因系統偵測到您離開作答畫面達 3 次，已依防作弊規定立即終止測驗並鎖定目前已填寫之答案。考試結束後將寄送成績單至您的信箱。';
+    subEl.textContent = '因系統偵測到您離開作答畫面達 4 次，已依防作弊規定立即終止測驗並鎖定目前已填寫之答案。考試結束後將寄送成績單至您的信箱。';
   } else if (statusReason.includes('測驗結束') || statusReason.includes('考官結束') || statusReason.includes('結束作答')) {
     iconWrap.classList.add('forced');
     titleEl.textContent = '考官已結束本次測驗並強制交卷';

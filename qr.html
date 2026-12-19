@@ -31,16 +31,32 @@
 
     .qr-standalone-container {
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 20px;
       padding: 24px;
+      max-width: 640px;
+      text-align: center;
     }
 
     #standaloneQrImg {
-      width: min(80vmin, 520px);
-      height: min(80vmin, 520px);
+      width: min(72vmin, 500px);
+      height: min(72vmin, 500px);
       object-fit: contain;
       display: block;
+    }
+
+    .qr-browser-notice {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      font-size: clamp(1rem, 2.4vmin, 1.35rem);
+      font-weight: 600;
+      line-height: 1.6;
+      color: #b91c1c;
+      background-color: #fef2f2;
+      border: 1.5px solid #fecaca;
+      border-radius: 10px;
+      padding: 14px 20px;
     }
   </style>
 </head>
@@ -48,6 +64,7 @@
 <body>
   <div class="qr-standalone-container">
     <img id="standaloneQrImg" alt="測驗連線 QR Code">
+    <p class="qr-browser-notice">請使用手機或裝置之內建瀏覽器開啟連結，請勿使用LINE程式內之瀏覽器開啟以免作答過程中發生錯誤。</p>
   </div>
 
   <script>
