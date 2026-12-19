@@ -4861,7 +4861,7 @@ function buildSubmissionRowElement(sub, sessionId) {
       ? `<span class="badge badge-danger">${sub.warningCount} 次</span>`
       : `<span class="text-muted">0 次</span>`;
 
-  const scoreColor = sub.score >= 60 ? 'var(--primary-darker)' : 'var(--danger)';
+  const scoreColor = sub.score >= 70 ? 'var(--primary-darker)' : 'var(--danger)';
   const emailDisplay = sub.studentEmail
     ? `<span style="font-size:0.86rem;">${escapeHtml(sub.studentEmail)}</span>`
     : `<span class="text-muted text-sm">未填寫</span>`;
@@ -4988,7 +4988,7 @@ function extractStudentAnswersForEmail(sub, sessionObj) {
 }
 
 function buildPlainTextScoreEmail(sub, sessionObj) {
-  const passText = Number(sub.score) >= 60 ? '及格' : '未達及格標準(60分)';
+  const passText = Number(sub.score) >= 70 ? '及格' : '未達及格標準(70分)';
   const examDateStr = sub.examDate || sessionObj.examDate || '-';
   const studentAnswers = extractStudentAnswersForEmail(sub, sessionObj);
   const ansSummaryLines = studentAnswers.map(
@@ -5337,7 +5337,7 @@ function viewHistorySessionDetail(histId) {
   document.getElementById('histStatMean').textContent = `${st.mean} 分`;
   document.getElementById('histStatStdDev').textContent = `標準差：${st.stdDev}`;
   document.getElementById('histStatMedian').textContent = `${st.median} 分`;
-  document.getElementById('histStatPassRate').textContent = `及格率 (≥60分)：${st.passRate}%`;
+  document.getElementById('histStatPassRate').textContent = `及格率 (≥70分)：${st.passRate}%`;
   document.getElementById('histStatMaxMin').textContent = subs.length > 0 ? `${st.max} / ${st.min}` : '- / -';
 
   renderErrorRankingIntoContainer(
@@ -5572,7 +5572,7 @@ function calculateStatsForList(targetSubmissions) {
 
   const max = scores[scores.length - 1];
   const min = scores[0];
-  const passCount = scores.filter(s => s >= 60).length;
+  const passCount = scores.filter(s => s >= 70).length;
   const passRate = Math.round((passCount / count) * 100);
   const forcedCount = targetSubmissions.filter(s => String(s.status || '').includes('強制終止')).length;
 
@@ -5730,7 +5730,7 @@ function renderExaminerAnalyticsTab() {
   document.getElementById('statAverageScore').innerHTML = `${stats.mean} <small>分</small>`;
   document.getElementById('statStdDev').textContent = `標準差：${stats.stdDev}`;
   document.getElementById('statMedianScore').innerHTML = `${stats.median} <small>分</small>`;
-  document.getElementById('statPassRate').textContent = `及格率 (≥60分)：${stats.passRate}%`;
+  document.getElementById('statPassRate').textContent = `及格率 (≥70分)：${stats.passRate}%`;
   document.getElementById('statMaxMinScore').textContent =
     visibleSubs.length > 0 ? `${stats.max} / ${stats.min}` : '- / -';
 
